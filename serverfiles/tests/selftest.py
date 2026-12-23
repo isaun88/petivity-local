@@ -354,6 +354,20 @@ def test_live_manager_native_demand() -> None:
     assert lv.status()["recorder_holds"] == 0
 
 
+def test_live_manager_cached_snapshot() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "live_last.jpg"
+        p.write_bytes(b"\xff\xd8\xff\xe0test")
+        lv = live_mod.LiveVideoManager("rtsp://192.0.2.20:554/live/0", cache_path=p)
+        assert lv.cached_snapshot(300) == b"\xff\xd8\xff\xe0test"
+        assert lv.cached_snapshot(0) is None
+        lv._frame_ts = time.time() - 1000
+        assert lv.cached_snapshot(300) is None
+        lv._write_cache(b"\xff\xd8\xff\xe0new", force=True)
+        lv2 = live_mod.LiveVideoManager("rtsp://192.0.2.20:554/live/0", cache_path=p)
+        assert lv2.cached_snapshot(60) == b"\xff\xd8\xff\xe0new"
+
+
 def test_recorder_watch_and_retention() -> None:
     class FakeLive:
         rtsp_url = "rtsp://192.0.2.20:554/live/0"
@@ -596,6 +610,7 @@ def main() -> int:
         test_ha_payloads_and_discovery,
         test_live_manager_demand,
         test_live_manager_native_demand,
+        test_live_manager_cached_snapshot,
         test_recorder_watch_and_retention,
         test_backend_message_and_http,
     ]

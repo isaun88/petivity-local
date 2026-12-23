@@ -102,6 +102,7 @@ class Settings:
     live_jpeg_quality: int = 76
     live_max_width: int = 0
     live_shim_timeout: float = 5.0
+    live_snapshot_cache_seconds: float = 300.0
     enable_recording: bool = True
     record_model_specs: str = (
         "/data/models/yolox_nano.onnx@416,"
@@ -156,6 +157,7 @@ class Settings:
             live_jpeg_quality=int(os.environ.get("LIVE_JPEG_QUALITY", "76")),
             live_max_width=int(os.environ.get("LIVE_MAX_WIDTH", "0")),
             live_shim_timeout=float(os.environ.get("LIVE_SHIM_TIMEOUT", "5")),
+            live_snapshot_cache_seconds=float(os.environ.get("LIVE_SNAPSHOT_CACHE_SECONDS", "300")),
             enable_recording=env_bool("ENABLE_RECORDING", True),
             record_model_specs=os.environ.get(
                 "RECORD_MODEL_SPECS",
@@ -446,6 +448,16 @@ class RequestHandler(BaseHTTPRequestHandler):
         except ValueError:
             timeout = 15.0
         timeout = max(1.0, min(30.0, timeout))
+        fresh = (qs.get("fresh", ["0"])[0] or "").strip().lower() in ("1", "true", "yes", "on")
+        try:
+            max_age = float(qs.get("max_age", [str(self.app.cfg.live_snapshot_cache_seconds)])[0])
+        except ValueError:
+            max_age = self.app.cfg.live_snapshot_cache_seconds
+        if not fresh and max_age > 0:
+            cached = live.cached_snapshot(max_age)
+            if cached:
+                self._reply(200, cached, "image/jpeg")
+                return
         frame = live.snapshot(timeout=timeout)
         if not frame:
             status = live.status()
@@ -844,6 +856,7 @@ class PetivityBackend:
             jpeg_quality=settings.live_jpeg_quality,
             max_width=settings.live_max_width,
             shim_timeout=settings.live_shim_timeout,
+            cache_path=settings.data_dir / "live_last.jpg",
         )
         self.recorder = PetivityRecorder(
             self.live,

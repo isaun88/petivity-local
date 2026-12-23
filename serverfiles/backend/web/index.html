@@ -500,7 +500,7 @@
     const img = $("snapImg");
     $("livePlaceholder").style.display = "none";
     img.style.display = "block";
-    img.src = "/api/live/snapshot.jpg?t=" + Date.now();
+    img.src = "/api/live/snapshot.jpg?fresh=1&t=" + Date.now();
     toast("Requesting snapshot — camera may take a few seconds to wake");
     renderLive();
   }

@@ -30,6 +30,7 @@ import logging
 import threading
 import time
 from collections import deque
+from pathlib import Path
 from typing import Any
 
 LOG = logging.getLogger("petivity-local.live")
@@ -47,6 +48,7 @@ class LiveVideoManager:
         max_width: int = 0,
         open_timeout: float = 4.0,
         shim_timeout: float = 5.0,
+        cache_path: str | Path | None = None,
     ) -> None:
         self.rtsp_url = rtsp_url
         self.enabled = bool(enabled)
@@ -88,6 +90,17 @@ class LiveVideoManager:
         self._last_warn_ts = 0.0
         self._frames_published = 0
         self._streams_opened = 0
+        self._cache_path = Path(cache_path) if cache_path else None
+        self._last_cache_write = 0.0
+        if self._cache_path is not None:
+            try:
+                if self._cache_path.is_file():
+                    cached = self._cache_path.read_bytes()
+                    if cached.startswith(b"\xff\xd8\xff"):
+                        self._frame = cached
+                        self._frame_ts = self._cache_path.stat().st_mtime
+            except OSError:
+                pass
 
         # native passthrough state
         self._native_streams = 0
@@ -289,6 +302,31 @@ class LiveVideoManager:
         with self._cond:
             return self._seq
 
+    def cached_snapshot(self, max_age: float) -> bytes | None:
+        """Return the last JPEG if it is at most max_age seconds old (no camera wake)."""
+        if max_age <= 0:
+            return None
+        with self._cond:
+            if self._frame is not None and self._frame_ts and (time.time() - self._frame_ts) <= max_age:
+                return self._frame
+        return None
+
+    def _write_cache(self, data: bytes, force: bool = False) -> None:
+        if self._cache_path is None or not data:
+            return
+        now = time.monotonic()
+        with self._cond:
+            if not force and now - self._last_cache_write < 10.0:
+                return
+            self._last_cache_write = now
+        try:
+            self._cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._cache_path.with_name(self._cache_path.name + ".tmp")
+            tmp.write_bytes(data)
+            tmp.replace(self._cache_path)
+        except OSError:
+            pass
+
     def wait_frame(self, after_seq: int, timeout: float = 2.0) -> tuple[int, bytes | None]:
         deadline = time.monotonic() + timeout
         with self._cond:
@@ -324,6 +362,8 @@ class LiveVideoManager:
                 elif self._native_viewers == 0:
                     self._demand_until = 0.0
             self._cond.notify_all()
+        if frame is not None:
+            self._write_cache(frame, force=True)
         return frame
 
     # -------------------------------------------------------------------- errors
@@ -462,6 +502,7 @@ class LiveVideoManager:
                     self._encode_times.append(now)
                     self._frames_published += 1
                     self._cond.notify_all()
+                self._write_cache(jpeg)
                 next_emit += frame_interval
                 if next_emit < now - frame_interval:
                     # Fell more than one interval behind (stall); resync instead of bursting.

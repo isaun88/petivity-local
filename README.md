@@ -213,7 +213,8 @@ Home Assistant 2026.6+ includes a built-in go2rtc WebRTC provider. Add a
 **Generic Camera** integration:
 
 - **Still Image URL**: `http://<server-ip>:8099/api/live/snapshot.jpg`
-  (optional; fetched on demand for thumbnails/snapshots)
+  (optional; served from the cached still for up to 300 s so HA thumbnail
+  refreshes don't keep the camera awake; `?fresh=1` forces a real capture)
 - **Stream Source**: `http://<server-ip>:8099/api/live/native.ts`
 - No username/password; verify SSL off; leave framerate at default.
 
@@ -297,7 +298,7 @@ Open `http://<server-ip>:8099/` for the dashboard:
 | GET | `/api/live/status` | live state, MJPEG/native viewers, shim state, fps/errors |
 | GET | `/api/live/stream.mjpg` | MJPEG (`multipart/x-mixed-replace`) |
 | GET | `/api/live/native.ts` | H.264 passthrough as HTTP MPEG-TS (no re-encode) |
-| GET | `/api/live/snapshot.jpg[?timeout=15]` | one JPEG frame |
+| GET | `/api/live/snapshot.jpg[?fresh=1&timeout=15]` | one JPEG frame; cached up to 300 s unless `fresh=1` forces an RTSP wake |
 | GET | `/api/recordings` | recorder status + clip metadata list |
 | GET | `/recordings/<file>.mp4` | recorded clip (Range / seeking supported) |
 | GET | `/feeder/rtsp/poll?cur=0\|1&ret=N` | feeder shim poll; returns `0`/`1` |
@@ -310,7 +311,8 @@ Open `http://<server-ip>:8099/` for the dashboard:
 Environment variables (defaults shown): `ENABLE_LIVE_VIDEO=true`,
 `FEEDER_RTSP_URL=rtsp://192.0.2.20:554/live/0`, `LIVE_IDLE_STOP=8`,
 `LIVE_FPS=24` (1–30), `LIVE_JPEG_QUALITY=76`, `LIVE_MAX_WIDTH=0`,
-`LIVE_SHIM_TIMEOUT=5`, `ENABLE_UPLOAD_RESPONDER=true`,
+`LIVE_SHIM_TIMEOUT=5`, `LIVE_SNAPSHOT_CACHE_SECONDS=300`,
+`ENABLE_UPLOAD_RESPONDER=true`,
 `ENABLE_RECORDING=true`,
 `RECORD_MODEL_SPECS=/data/models/yolox_nano.onnx@416,/data/models/yolox_tiny.onnx@416,/data/models/yolox_s.onnx@640`,
 `RECORD_CAT_CONFIDENCE=0.06`, `RECORD_DETECT_FPS=2`, `RECORD_STOP_GRACE=6`,
@@ -333,7 +335,8 @@ or network required.
 ## Security and privacy
 
 - **Never commit** `.env`, `certs/`, `feeder-push/`, `mosquitto/config/passwd`,
-  logs, `state.json`, uploads, device backups or the vendor `feeder` binary.
+  logs, `state.json`, `live_last.jpg`, uploads, recordings, detector model files,
+  device backups or the vendor `feeder` binary.
   The shipped `.gitignore` covers the usual generated paths.
 - The feeder's ADB shell is an unauthenticated root vulnerability on the stock
   device — keep it on an isolated IoT VLAN, never forward ADB/RTSP/MQTT ports
