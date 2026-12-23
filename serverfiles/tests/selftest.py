@@ -99,6 +99,7 @@ import petivity_state as state_mod  # noqa: E402
 import petivity_ha as ha  # noqa: E402
 import petivity_live as live_mod  # noqa: E402
 import petivity_record as record_mod  # noqa: E402
+import petivity_notify as notify_mod  # noqa: E402
 import petivity_backend as backend  # noqa: E402
 
 
@@ -250,6 +251,11 @@ def test_state_store() -> None:
         assert store2.set_feed_portion(3) and store2.snapshot()["feed_portion"] == 3
         assert store2.set_feed_portion(6) and store2.snapshot()["feed_portion"] == 6
         assert not store2.set_feed_portion(0) and not store2.set_feed_portion(7) and not store2.set_feed_portion(True)
+        assert store2.snapshot()["quiet_ir"] is True
+        store2.set_quiet_ir(False)
+        assert store2.snapshot()["quiet_ir"] is False
+        assert state_mod.StateStore(Path(td), "TESTDEVICE01").snapshot()["quiet_ir"] is False
+        assert store2.status_copy()["Battery"] == 100
 
 
 def test_ha_payloads_and_discovery() -> None:
@@ -271,8 +277,10 @@ def test_ha_payloads_and_discovery() -> None:
     assert out["rssi"] == "-44" and out["mcu_fw"] == "3.1.6" and out["next_feed"].endswith("Z")
     assert json.loads(out["shadow"])["V"] == "1.1.1" and json.loads(out["last_dispense"])["Status"] == "Success"
     assert out["feed_portion"] == "0.25" and out["last_status"].endswith("Z")
+    assert out["quiet_ir"] == "ON"
     assert ha.build_state_payloads({"feed_portion": 6})["feed_portion"] == "0.75"
     assert ha.build_state_payloads({"feed_portion": 99})["feed_portion"] == "0.125"
+    assert ha.build_state_payloads({"quiet_ir": False})["quiet_ir"] == "OFF"
 
     cfg = types.SimpleNamespace(device_mid="TESTDEVICE01", ha_discovery_prefix="homeassistant")
     msgs = ha.build_discovery_messages(cfg)
@@ -281,6 +289,7 @@ def test_ha_payloads_and_discovery() -> None:
     assert "homeassistant/sensor/petivity_testdevice01/battery/config" in topics
     assert "homeassistant/number/petivity_testdevice01/feed_portion/config" in topics
     assert "homeassistant/button/petivity_testdevice01/feed_now/config" in topics
+    assert "homeassistant/switch/petivity_testdevice01/quiet_ir/config" in topics
     for t, c in msgs:
         assert c["device"]["identifiers"] == ["petivity_testdevice01"]
         assert c["availability_topic"] == "petivity/TESTDEVICE01/availability"
@@ -289,6 +298,10 @@ def test_ha_payloads_and_discovery() -> None:
     num_cfg = dict(msgs)["homeassistant/number/petivity_testdevice01/feed_portion/config"]
     assert num_cfg["min"] == 0.125 and num_cfg["max"] == 0.75 and num_cfg["step"] == 0.125
     assert num_cfg["unit_of_measurement"] == "cup"
+    sw_cfg = dict(msgs)["homeassistant/switch/petivity_testdevice01/quiet_ir/config"]
+    assert sw_cfg["command_topic"] == "petivity/TESTDEVICE01/cmd/quiet_ir"
+    assert sw_cfg["state_topic"] == "petivity/TESTDEVICE01/state/quiet_ir"
+    assert sw_cfg["payload_on"] == "ON" and sw_cfg["payload_off"] == "OFF"
 
 
 def test_live_manager_demand() -> None:
@@ -427,6 +440,123 @@ def test_recorder_watch_and_retention() -> None:
         assert rec.status()["recordings_count"] == 2 and rec.status()["recordings_bytes"] == 4096
 
 
+def test_discord_notifier_and_alerts() -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    received: list[tuple[str, dict, bytes]] = []
+
+    class HookHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def log_message(self, *args):  # noqa: D401
+            return None
+
+        def do_POST(self):  # noqa: N802
+            n = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(n)
+            received.append((self.path, {k: v for k, v in self.headers.items()}, body))
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    def wait_for(pred, timeout: float = 8.0) -> bool:
+        end = time.time() + timeout
+        while time.time() < end:
+            if pred():
+                return True
+            time.sleep(0.02)
+        return pred()
+
+    with tempfile.TemporaryDirectory() as td:
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), HookHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        port = srv.server_address[1]
+        rec_dir = Path(td) / "recordings"
+        rec_dir.mkdir()
+        notifier = notify_mod.DiscordNotifier(
+            alert_webhook=f"http://127.0.0.1:{port}/alert",
+            recording_webhook=f"http://127.0.0.1:{port}/rec",
+            data_dir=Path(td),
+            battery_low_pct=20,
+            alert_cooldown=300.0,
+            timeout=5.0,
+        )
+        st = notifier.status()
+        assert st["enabled"] and st["alerts_enabled"] and st["recordings_enabled"]
+        assert "/alert" not in json.dumps(st) and str(port) not in json.dumps(st)
+        notifier.start()
+        try:
+            engine = notify_mod.AlertEngine(battery_low_pct=20, cooldown=300.0)
+            base = {"Power": "AC", "Battery": 100, "Kibble": "Normal", "Jam": False, "Tip": False, "Bowl": True}
+            assert engine.on_status({}, base, notifier, now=1000.0) == []  # baseline: no alert
+            cur = dict(base, Power="Battery", Battery=85)
+            assert engine.on_status(base, cur, notifier, now=1100.0) == ["power_lost"]
+            assert engine.on_status(cur, cur, notifier, now=1200.0) == []
+            low = dict(cur, Battery=20)
+            assert engine.on_status(cur, low, notifier, now=1300.0) == ["battery_low"]
+            lower = dict(cur, Battery=10)
+            assert engine.on_status(low, lower, notifier, now=1400.0) == []  # latched
+            ac = dict(base, Battery=10)
+            assert engine.on_status(lower, ac, notifier, now=1400.0) == ["power_restored"]
+            cur2 = dict(ac, Power="Battery", Battery=15)
+            assert engine.on_status(ac, cur2, notifier, now=2000.0) == ["power_lost", "battery_low"]
+            assert engine.on_status(cur2, dict(cur2, Jam=True), notifier, now=2100.0) == ["jam"]
+            assert engine.on_status(dict(cur2, Jam=True), dict(cur2, Jam=False), notifier, now=2150.0) == []
+            assert engine.on_status(dict(cur2, Jam=False), dict(cur2, Jam=True), notifier, now=2200.0) == []  # cooldown
+            assert engine.on_status(dict(cur2, Jam=False), dict(cur2, Jam=True), notifier, now=3000.0) == ["jam"]
+            assert engine.on_status(cur2, dict(cur2, Tip=True), notifier, now=3001.0) == ["tip"]
+            assert engine.on_status(cur2, dict(cur2, Kibble="Low"), notifier, now=3100.0) == ["kibble_low"]
+            assert engine.on_status(dict(cur2, Kibble="Low"), dict(cur2, Kibble="Empty"), notifier, now=3200.0) == ["kibble_empty"]
+            assert engine.on_status(dict(cur2, Kibble="Empty"), dict(cur2, Kibble="Normal"), notifier, now=3300.0) == []
+            eng2 = notify_mod.AlertEngine(battery_low_pct=20, cooldown=60.0)
+            assert eng2.on_dispense({"Status": "Jammed", "Portion": 1}, notifier, now=4000.0) == ["jam"]
+            assert eng2.on_dispense({"Status": "Success", "Portion": 1}, notifier, now=4001.0) == []
+            assert eng2.on_dispense({"Status": "Tipped over"}, notifier, now=4002.0) == ["tip"]
+
+            def alert_posts():
+                return [r for r in received if r[0] == "/alert"]
+
+            assert wait_for(lambda: len(alert_posts()) >= 12), len(alert_posts())
+            first = json.loads(alert_posts()[0][2])
+            assert first["embeds"][0]["title"] == "AC power lost" and first["username"] == "Petivity Local"
+            titles = [json.loads(r[2])["embeds"][0]["title"] for r in alert_posts()]
+            assert any("Food level low" in x for x in titles) and any("Battery low" in x for x in titles)
+
+            clip = rec_dir / "20261223-030000.mp4"
+            clip.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"x" * 5000)
+            meta = {
+                "filename": clip.name,
+                "start_ts": 1798023600.0,
+                "end_ts": 1798023612.0,
+                "duration": 12.0,
+                "bytes": clip.stat().st_size,
+                "triggers": ["pir", "cat_detected"],
+                "max_cat_score": 0.42,
+                "stop_reason": "cat_absent",
+                "url": "/recordings/" + clip.name,
+            }
+            assert notifier.submit_recording(meta, rec_dir)
+            assert wait_for(lambda: any(r[0] == "/rec" for r in received))
+            path, headers, body = [r for r in received if r[0] == "/rec"][0]
+            assert path == "/rec" and "multipart/form-data" in headers.get("Content-Type", "")
+            assert b'name="payload_json"' in body and b"New cat recording" in body
+            assert b'name="files[0]"; filename="20261223-030000.mp4"' in body and b"ftypmp42" in body
+            assert notifier.submit_test()
+            assert wait_for(lambda: any(r[0] == "/alert" and b"Test notification" in r[2] for r in received))
+            st = notifier.status()
+            assert st["sent"] >= 14 and st["errors"] == 0, st
+            assert "http://127.0.0.1" not in json.dumps(st)
+        finally:
+            notifier.close()
+            srv.shutdown()
+            srv.server_close()
+
+        # disabled notifier: no network activity, submit returns False
+        off = notify_mod.DiscordNotifier(alert_webhook="", data_dir=Path(td))
+        assert off.status()["enabled"] is False and off.submit_test() is False
+        assert off.submit_alert(key="x", title="t") is False
+
+
 class FakeMsg:
     def __init__(self, topic, payload, qos=1, retain=False):
         self.topic = topic
@@ -519,17 +649,41 @@ def test_backend_message_and_http() -> None:
             lv = json.loads(data); assert st == 200 and lv["ok"] is True and lv["live"]["enabled"] is True
             assert lv["live"]["state"] == "idle" and lv["live"]["shim_online"] is False
             assert lv["live"]["native_url"] == "/api/live/native.ts" and lv["live"]["native_viewers"] == 0
-            # preload shim poll endpoint: 0 = keep RTSP stopped while nobody watches
+            # preload shim poll: first integer = RTSP demand, then quiet_ir + recording flags
             st, data = request("GET", "/feeder/rtsp/poll?cur=0&ret=0")
-            assert st == 200 and data == b"0"
+            assert st == 200 and data == b"0 1 0\n"
             app.live.register_viewer()
             st, data = request("GET", "/feeder/rtsp/poll?cur=0&ret=0")
-            assert st == 200 and data == b"1"
+            assert st == 200 and data == b"1 1 0\n"
             app.live.unregister_viewer()
             with app.live._cond:
                 app.live._demand_until = 0.0
             st, data = request("GET", "/feeder/rtsp/poll?cur=0&ret=0")
-            assert st == 200 and data == b"0"
+            assert st == 200 and data == b"0 1 0\n"
+            # quiet IR toggle via HA command topic -> state topic + poll flag
+            app._handle_message(fake, FakeMsg("petivity/TESTDEVICE01/cmd/quiet_ir", "OFF"))
+            assert app.state.data["quiet_ir"] is False
+            assert any(t == "petivity/TESTDEVICE01/state/quiet_ir" and p == b"OFF" for t, p, q, r in fake.published)
+            st, data = request("GET", "/feeder/rtsp/poll?cur=0&ret=0")
+            assert st == 200 and data == b"0 0 0\n"
+            app._handle_message(fake, FakeMsg("petivity/TESTDEVICE01/cmd/quiet_ir", "ON"))
+            assert app.state.data["quiet_ir"] is True
+            st, data = request("GET", "/feeder/rtsp/poll?cur=0&ret=0")
+            assert st == 200 and data == b"0 1 0\n"
+            # recording flag is forwarded to the shim (camera LED fade)
+            with app.recorder._cond:
+                app.recorder._recording = True
+            st, data = request("GET", "/feeder/rtsp/poll?cur=0&ret=0")
+            assert st == 200 and data == b"0 1 1\n"
+            with app.recorder._cond:
+                app.recorder._recording = False
+            assert app.recorder.recording_now() is False
+            # notification test endpoint without webhook configured
+            st, data = request("POST", "/api/notifications/test", body=b"{}", headers={"Content-Type": "application/json"})
+            assert st == 400 and json.loads(data)["ok"] is False
+            st, data = request("GET", "/api/state")
+            s = json.loads(data)
+            assert s["quiet_ir"] is True and s["notifications"]["enabled"] is False
 
             # web API -> c2d commands
             before = len(msgs())
@@ -612,6 +766,7 @@ def main() -> int:
         test_live_manager_native_demand,
         test_live_manager_cached_snapshot,
         test_recorder_watch_and_retention,
+        test_discord_notifier_and_alerts,
         test_backend_message_and_http,
     ]
     for t in tests:

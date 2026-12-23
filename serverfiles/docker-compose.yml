@@ -33,6 +33,11 @@ services:
       HTTP_PORT: "8099"
       DATA_DIR: /data
       ENABLE_UPLOAD_RESPONDER: ${ENABLE_UPLOAD_RESPONDER:-true}
+      # Optional Discord notifications (empty webhook URL = disabled).
+      DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL:-}
+      DISCORD_RECORDINGS_WEBHOOK_URL: ${DISCORD_RECORDINGS_WEBHOOK_URL:-}
+      DISCORD_BATTERY_LOW_PCT: ${DISCORD_BATTERY_LOW_PCT:-20}
+      DISCORD_ALERT_COOLDOWN: ${DISCORD_ALERT_COOLDOWN:-300}
       TZ: ${TZ:-UTC}
     ports:
       # HTTP upload endpoint + /healthz + dashboard. Must be reachable from the feeder.

@@ -22,11 +22,15 @@ and get on-demand native 24 fps live video plus a local web dashboard.
     shadow, next feeding time, dispense/activity events, uploads;
   - answers the feeder's object-ingestion requests with local HTTP upload URLs
     and stores files locally;
-  - Home Assistant MQTT Discovery: **24 entities** (sensors, binary sensors,
-    feed-portion number in cups, Feed now / Prime / Refresh schedule buttons);
+  - Home Assistant MQTT Discovery: **25 entities** (sensors, binary sensors,
+    feed-portion number in cups, Feed now / Prime / Refresh schedule buttons,
+    Quiet IR switch);
   - local web dashboard + JSON API (controls, schedule editor, events, uploads,
-    live camera, recordings, diagnostics) and an embeddable `/schedule` editor
-    for Home Assistant dashboard cards.
+    live camera, recordings, notifications, diagnostics) and an embeddable
+    `/schedule` editor for Home Assistant dashboard cards;
+  - optional Discord webhook notifications: jam, tipped over, food low/empty,
+    AC power loss/restore, low battery, plus finished cat recordings uploaded
+    as MP4 (large clips are transcoded to a compact 480p preview).
 - **On-demand live video**:
   - reuses the stock feeder's built-in RTSP server (H.264 1280×720, ~24 fps),
     started/stopped with a tiny feeder-side preload shim;
@@ -46,6 +50,14 @@ and get on-demand native 24 fps live video plus a local web dashboard.
   - dashcam-style retention: clips older than `RECORD_RETENTION_DAYS` (default
     7) or beyond `RECORD_MAX_CLIPS` (default 100) are removed oldest-first;
   - inline playback in the dashboard Recordings panel and HTTP Range serving.
+- **Feeder-side polish** (all via the preload shim; no binary file patches):
+  - **Quiet IR** switch (default ON): suppresses the IR-cut filter's redundant
+    day/night solenoid pulses and close-time reset so the camera only clicks
+    when the ambient day/night mode actually changes;
+  - camera LED (green) fades in/out while a recording is active;
+  - higher-quality H.264 encoder profile (VBR 1200 kbps instead of 360 kbps,
+    tighter QP limits, same 1280×720 / 24 fps), configurable via
+    `video_kbps` in `/userdata/feeder_ctrl.conf`.
 - **Accurate portion sizes**: 1/8-cup units (official 1/8 cup ≈ 12 g up to
   3/4 cup ≈ 72 g per meal), surfaced in cups/grams in the dashboard and HA.
 
@@ -95,6 +107,7 @@ serverfiles/                 server stack (copy/deploy as needed)
     petivity_ha.py           HA MQTT Discovery + state payloads
     petivity_live.py         on-demand MJPEG + native TS view accounting
     petivity_record.py       YOLOX cat detector + MP4 event recorder + retention
+    petivity_notify.py       Discord webhook notifier + feeder alert rules
     petivity_backend.py      MQTT bridge, upload server, HTTP dashboard/API
     petivity_cli.py          ping / prime / dispense / schedule CLI
     schedule.sample.json     fictional 7-day sample schedule (UTC)
@@ -102,7 +115,8 @@ serverfiles/                 server stack (copy/deploy as needed)
     web/schedule.html        compact schedule editor for HA iframe cards (/schedule)
   tests/selftest.py          offline tests (paho MQTT stubbed), no hardware needed
 feeder-tools/                build/apply tools for the feeder side
-  libfeeder_ctrl.c           preloaded uClibc shim (RTSP control polling)
+  libfeeder_ctrl.c           preloaded uClibc shim (RTSP poll, GPIO quiet-IR hook,
+                             recording LED fade, encoder profile override)
   build-feeder-ctrl.ps1      cross-compile shim (clang/lld, armv7 hard-float)
   arm_call.c, build-arm-call.ps1  small ARM ptrace function-call debug helper
   preload_test.c             LD_PRELOAD + pthread sanity test
@@ -167,7 +181,10 @@ data). The exact binary offsets are firmware-build-specific.
    ```
    The shim's built-in default backend is a documentation IP (`192.0.2.10:8099`);
    write your real backend to `/userdata/feeder_ctrl.conf` as `IP:PORT` (e.g.
-   `adb shell 'echo 192.0.2.50:8099 > /userdata/feeder_ctrl.conf'`).
+   `adb shell 'echo 192.0.2.50:8099 > /userdata/feeder_ctrl.conf'`). Optional
+   second line `video_kbps=1200` tunes the encoder profile (400–4000 kbps).
+   The shim also hooks the feeder's own GPIO helper in memory to implement
+   Quiet IR and the recording LED fade; no binary file patch is made.
 5. **Start `feeder-local` with the shim** from the stock startup script (e.g.
    `/oem/usr/bin/RkLunch.sh`), replacing the stock feeder launch line:
    ```sh
@@ -188,7 +205,7 @@ To revert: restore your backup and remove `/userdata/libfeeder_ctrl.so`,
 
 Add the **MQTT** integration pointing at `<server-ip>:1883` with
 `MQTT_USER` / `MQTT_PASS` from `.env` (MQTT 3.1.1 or 5.x both work with
-Mosquitto). Discovery prefix `homeassistant`. One device appears with 24
+Mosquitto). Discovery prefix `homeassistant`. One device appears with 25
 entities:
 
 - 14 sensors: Battery, Power source, Kibble level, Last cat, Wi-Fi signal
@@ -201,9 +218,14 @@ entities:
   unit `cup`). State/command topic also accept legacy 1/8-cup integer units
   (1–6).
 - 3 buttons: Feed now, Prime, Refresh schedule.
+- 1 switch: **Quiet IR (no camera click)** (`state`/`cmd` topic
+  `petivity/<DEVICE_MID>/{state,cmd}/quiet_ir`, `ON`/`OFF`, default `ON`).
+  When ON the shim suppresses redundant IR-cut filter solenoid pulses (the
+  clicking on camera wake/close); the filter still switches on a real
+  day/night change. Turning it OFF restores stock pulsing.
 
 State topics: `petivity/<DEVICE_MID>/state/<key>` (e.g. `battery`, `bowl`,
-`shadow`, `last_dispense`, `next_feed`, `feed_portion`); availability:
+`shadow`, `last_dispense`, `next_feed`, `feed_portion`, `quiet_ir`); availability:
 `petivity/<DEVICE_MID>/availability`; commands:
 `petivity/<DEVICE_MID>/cmd/<key>`.
 
@@ -260,6 +282,33 @@ copies H.264 packets into an MP4 while a cat is detected. Stops after 6 s with
 no cat; long visits split at 300 s; retention removes clips older than 7 days
 or beyond 100 clips, oldest first.
 
+While a recording is active, the feeder's green camera LED fades in/out
+repeatedly (software PWM via the shim) and returns to its normal steady state
+when the clip ends.
+
+### Discord notifications
+
+Set `DISCORD_WEBHOOK_URL` (incoming webhook for a Discord channel) in
+`serverfiles/.env` and restart `petivity-local`; optionally set
+`DISCORD_RECORDINGS_WEBHOOK_URL` to send clips to a different channel, plus
+`DISCORD_BATTERY_LOW_PCT` (default 20) and `DISCORD_ALERT_COOLDOWN` (default
+300 s). Leave the URL empty to disable. The server needs outbound HTTPS to
+`discord.com`; the feeder itself stays WAN-blocked (notifications are sent
+by the backend).
+
+- Alerts on status transitions: **jam**, **tipped over**, **food low/empty**,
+  **AC power lost / restored**, **battery low** (while on battery power), and
+  dispense fault/failure statuses when reported. Baselines are not alerted and
+  repeats are throttled by the cooldown.
+- Finished recordings are uploaded to the recordings webhook as MP4
+  attachments with duration/size/triggers/cat score. Discord's upload limit is
+  10 MB; clips above `DISCORD_MAX_UPLOAD_MB` (default 9) are re-encoded to a
+  compact 480p preview that fits, with a note showing the original size.
+- Deliveries run on a background thread. `GET /api/state` exposes
+  `notifications` status/counters (never the webhook URL); the dashboard has a
+  **Notifications** panel with **Send Discord test** (`POST
+  /api/notifications/test`).
+
 ## Portion sizes
 
 The feeder protocol only carries integer portion counts. Petivity's published
@@ -301,12 +350,13 @@ Open `http://<server-ip>:8099/` for the dashboard:
 | GET | `/api/live/snapshot.jpg[?fresh=1&timeout=15]` | one JPEG frame; cached up to 300 s unless `fresh=1` forces an RTSP wake |
 | GET | `/api/recordings` | recorder status + clip metadata list |
 | GET | `/recordings/<file>.mp4` | recorded clip (Range / seeking supported) |
-| GET | `/feeder/rtsp/poll?cur=0\|1&ret=N` | feeder shim poll; returns `0`/`1` |
+| GET | `/feeder/rtsp/poll?cur=0\|1&ret=N` | feeder shim poll; returns `<rtsp> <quiet_ir> <recording>` (first int is start/stop RTSP) |
 | GET | `/uploads/<OT>/<file>` | stored uploads |
 | POST | `/api/feed` `{"cups": 0.125..0.75}` or `{"portion": 1..6}` | DispenseNow |
 | POST | `/api/prime` | Priming |
 | POST | `/api/request_shadow` | request schedule shadow |
 | POST | `/api/schedule` `{V,TZN,SCH}` or `SCH` | replace whole-week schedule |
+| POST | `/api/notifications/test` | queue a Discord test notification (400 if disabled) |
 
 Environment variables (defaults shown): `ENABLE_LIVE_VIDEO=true`,
 `FEEDER_RTSP_URL=rtsp://192.0.2.20:554/live/0`, `LIVE_IDLE_STOP=8`,
@@ -318,7 +368,10 @@ Environment variables (defaults shown): `ENABLE_LIVE_VIDEO=true`,
 `RECORD_CAT_CONFIDENCE=0.06`, `RECORD_DETECT_FPS=2`, `RECORD_STOP_GRACE=6`,
 `RECORD_PIR_WATCH=30`, `RECORD_DISPENSE_WATCH=90`,
 `RECORD_MIN_CLIP_SECONDS=2`, `RECORD_MAX_CLIP_SECONDS=300`,
-`RECORD_RETENTION_DAYS=7`, `RECORD_MAX_CLIPS=100`.
+`RECORD_RETENTION_DAYS=7`, `RECORD_MAX_CLIPS=100`,
+`DISCORD_WEBHOOK_URL=` (empty = disabled), `DISCORD_RECORDINGS_WEBHOOK_URL=`,
+`DISCORD_BATTERY_LOW_PCT=20`, `DISCORD_ALERT_COOLDOWN=300`,
+`DISCORD_MAX_UPLOAD_MB=9`.
 
 ## Testing
 
@@ -328,9 +381,11 @@ python serverfiles/tests/selftest.py
 
 Offline self-test (stdlib + paho-mqtt stubbed): JWT/SRF and schedule/portion
 validation, upload links, state persistence and next-feed logic, HA discovery
-payloads, live demand accounting (MJPEG/native/snapshot), recorder trigger and
-retention bookkeeping, and the HTTP API/schedule/recordings serving. No feeder
-or network required.
+payloads (including the Quiet IR switch), live demand accounting
+(MJPEG/native/snapshot), recorder trigger and retention bookkeeping, Discord
+alert rules + JSON/multipart webhook delivery against a local test server, and
+the HTTP API/schedule/recordings/notifications serving. No feeder or network
+required.
 
 ## Security and privacy
 

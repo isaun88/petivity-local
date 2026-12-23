@@ -86,6 +86,7 @@ def build_state_payloads(data: dict[str, Any]) -> dict[str, str]:
     last_status = _iso_utc(data.get("status_ts"))
     if last_status:
         out["last_status"] = last_status
+    out["quiet_ir"] = "ON" if bool(data.get("quiet_ir", True)) else "OFF"
 
     shadow = data.get("shadow")
     if isinstance(shadow, dict) and shadow:
@@ -223,6 +224,20 @@ def build_discovery_messages(cfg: Any) -> list[tuple[str, dict[str, Any]]]:
             "command_topic": cmd_topic(mid, "request_shadow"),
             "payload_press": "PRESS",
             "icon": "mdi:refresh",
+        },
+    )
+    add(
+        "switch",
+        "quiet_ir",
+        {
+            "name": "Quiet IR (no camera click)",
+            "state_topic": state_topic(mid, "quiet_ir"),
+            "command_topic": cmd_topic(mid, "quiet_ir"),
+            "payload_on": "ON",
+            "payload_off": "OFF",
+            "state_on": "ON",
+            "state_off": "OFF",
+            "icon": "mdi:volume-off",
         },
     )
     return msgs

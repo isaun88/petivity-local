@@ -96,6 +96,7 @@ class StateStore:
     def _defaults() -> dict[str, Any]:
         return {
             "feed_portion": 1,
+            "quiet_ir": True,
             "last_d2c_ts": 0.0,
             "status": {},
             "status_ts": 0.0,
@@ -148,6 +149,11 @@ class StateStore:
         with self._lock:
             return copy.deepcopy(self.data)
 
+    def status_copy(self) -> dict[str, Any]:
+        with self._lock:
+            st = self.data.get("status")
+            return dict(st) if isinstance(st, dict) else {}
+
     # ---- mutations -------------------------------------------------------
     def touch(self, ts: float) -> None:
         with self._lock:
@@ -163,6 +169,11 @@ class StateStore:
             self.data["feed_portion"] = portion
             self._save_locked()
         return True
+
+    def set_quiet_ir(self, enabled: bool) -> None:
+        with self._lock:
+            self.data["quiet_ir"] = bool(enabled)
+            self._save_locked()
 
     def _add_event_locked(self, ts: float, kind: str, title: str, data: dict[str, Any]) -> None:
         ev = {"ts": float(ts), "kind": kind, "title": title, "data": data}

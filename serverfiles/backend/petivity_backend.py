@@ -67,6 +67,7 @@ from petivity_proto import (
 from petivity_state import StateStore, decode_jwt_payload
 from petivity_live import LiveVideoManager
 from petivity_record import PetivityRecorder
+from petivity_notify import AlertEngine, DiscordNotifier
 
 LOG = logging.getLogger("petivity-local")
 TOPIC_RE = re.compile(r"^messages/([^/]+)/(\d+)/([^/]+)/(c2d|d2c)$")
@@ -118,6 +119,11 @@ class Settings:
     record_max_clip_seconds: float = 300.0
     record_retention_days: float = 7.0
     record_max_clips: int = 100
+    discord_webhook_url: str = ""
+    discord_recordings_webhook_url: str = ""
+    discord_battery_low_pct: int = 20
+    discord_alert_cooldown: float = 300.0
+    discord_max_upload_mb: float = 9.0
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -172,6 +178,11 @@ class Settings:
             record_max_clip_seconds=float(os.environ.get("RECORD_MAX_CLIP_SECONDS", "300")),
             record_retention_days=float(os.environ.get("RECORD_RETENTION_DAYS", "7")),
             record_max_clips=int(os.environ.get("RECORD_MAX_CLIPS", "100")),
+            discord_webhook_url=os.environ.get("DISCORD_WEBHOOK_URL", "").strip(),
+            discord_recordings_webhook_url=os.environ.get("DISCORD_RECORDINGS_WEBHOOK_URL", "").strip(),
+            discord_battery_low_pct=int(os.environ.get("DISCORD_BATTERY_LOW_PCT", "20")),
+            discord_alert_cooldown=float(os.environ.get("DISCORD_ALERT_COOLDOWN", "300")),
+            discord_max_upload_mb=float(os.environ.get("DISCORD_MAX_UPLOAD_MB", "9")),
         )
 
 
@@ -435,7 +446,11 @@ class RequestHandler(BaseHTTPRequestHandler):
         except ValueError:
             ret = 0
         want = self.app.live.shim_poll(cur, ret)
-        self._reply(200, b"1" if want else b"0", "text/plain; charset=utf-8")
+        quiet = 1 if bool(self.app.state.data.get("quiet_ir", True)) else 0
+        rec = 1 if self.app.recorder.recording_now() else 0
+        # First integer is the RTSP demand (old shim reads only the first char);
+        # optional flags drive quiet IR-cut + camera-LED fade in the shim.
+        self._reply(200, f"{want} {quiet} {rec}\n".encode("ascii"), "text/plain; charset=utf-8")
 
     def _serve_live_snapshot(self, parsed: urllib.parse.SplitResult) -> None:
         live = self.app.live
@@ -718,6 +733,19 @@ class RequestHandler(BaseHTTPRequestHandler):
                 payload = self.app.action_schedule(body)
                 self._reply_json(200, {"ok": True, "action": "schedule", "sent": payload})
                 return
+            if path == "/api/notifications/test":
+                if not self.app.notifier.active:
+                    self._reply_json(
+                        400,
+                        {
+                            "ok": False,
+                            "error": "Discord webhook is not configured (set DISCORD_WEBHOOK_URL in .env and restart)",
+                        },
+                    )
+                    return
+                ok = self.app.notifier.submit_test()
+                self._reply_json(200 if ok else 503, {"ok": ok, "notifications": self.app.notifier.status()})
+                return
             self._reply_json(404, {"ok": False, "error": "unknown API endpoint"})
         except RuntimeError as exc:
             self._reply_json(503, {"ok": False, "error": str(exc)})
@@ -874,6 +902,19 @@ class PetivityBackend:
             max_clips=settings.record_max_clips,
             on_finished=self._on_recording_finished,
         )
+        self.notifier = DiscordNotifier(
+            alert_webhook=settings.discord_webhook_url,
+            recording_webhook=settings.discord_recordings_webhook_url,
+            data_dir=settings.data_dir,
+            enabled=True,
+            battery_low_pct=settings.discord_battery_low_pct,
+            alert_cooldown=settings.discord_alert_cooldown,
+            max_upload_bytes=max(1, int(settings.discord_max_upload_mb * 1024 * 1024)),
+        )
+        self.alerts = AlertEngine(
+            battery_low_pct=settings.discord_battery_low_pct,
+            cooldown=settings.discord_alert_cooldown,
+        )
         self._heartbeat: threading.Thread | None = None
 
     def _on_recording_finished(self, meta: dict[str, Any]) -> None:
@@ -886,6 +927,11 @@ class PetivityBackend:
             )
         except Exception:  # noqa: BLE001
             LOG.exception("failed to record recording event")
+        try:
+            if self.notifier.active:
+                self.notifier.submit_recording(meta, self.recorder.recordings_dir)
+        except Exception:  # noqa: BLE001
+            LOG.exception("failed to queue recording for Discord")
 
     # ---- state helpers
     def is_feeder_online(self, now: float | None = None) -> bool:
@@ -912,6 +958,8 @@ class PetivityBackend:
         snap["live"] = self.live.status()
         snap["recorder"] = self.recorder.status()
         snap["recordings"] = self.recorder.list_recordings(limit=60)
+        snap["quiet_ir"] = bool(snap.get("quiet_ir", True))
+        snap["notifications"] = self.notifier.status()
         return snap
 
     def on_state_changed(self) -> None:
@@ -1089,10 +1137,12 @@ class PetivityBackend:
         if direction == "d2c":
             ts = time.time()
             self.state.touch(ts)
+            prev_status = self.state.status_copy()
             changed = None
             if parsed is not None:
                 changed = self.state.apply_d2c(t, parsed, ts)
                 self._maybe_recording_trigger(t, parsed)
+                self._maybe_alerts(t, parsed, prev_status)
             else:
                 self.state.save()
             if t != 29 or changed in ("dispense", "activity", "shadow", "device_info"):
@@ -1126,6 +1176,25 @@ class PetivityBackend:
             self.recorder.notify("dispense")
         elif sub == 3 and pl.get("PIR") is True:
             self.recorder.notify("pir")
+
+    def _maybe_alerts(self, t: int | None, parsed: Any, prev_status: dict[str, Any]) -> None:
+        """Evaluate feeder status/dispense changes for Discord alerts."""
+        try:
+            if t != 29 or not isinstance(parsed, dict):
+                return
+            m = parsed.get("M")
+            if not isinstance(m, dict):
+                return
+            sub = m.get("SUB")
+            pl = m.get("PL")
+            if not isinstance(pl, dict):
+                return
+            if sub == 4:
+                self.alerts.on_dispense(pl, self.notifier)
+            elif sub == 3 or ("Battery" in pl and "Bowl" in pl and "Portion" not in pl):
+                self.alerts.on_status(prev_status, self.state.status_copy(), self.notifier)
+        except Exception:  # noqa: BLE001
+            LOG.exception("alert evaluation failed")
 
     def _answer_upload_request(self, client, b: str, t: int, obj: dict[str, Any]) -> None:
         if not self.cfg.public_base_url:
@@ -1180,6 +1249,17 @@ class PetivityBackend:
             elif cmd == "schedule":
                 obj = json.loads(text)
                 self.action_schedule(obj)
+            elif cmd == "quiet_ir":
+                value = text.strip().lower()
+                if value in ("on", "1", "true", "yes", "enable", "enabled"):
+                    self.state.set_quiet_ir(True)
+                elif value in ("off", "0", "false", "no", "disable", "disabled"):
+                    self.state.set_quiet_ir(False)
+                else:
+                    LOG.warning("rejected quiet_ir=%r", text[:40])
+                    return
+                LOG.info("quiet IR mode %s", "enabled" if self.state.data.get("quiet_ir") else "disabled")
+                self._sync_state()
             elif cmd == "ping":
                 self.action_ping()
             else:
@@ -1252,6 +1332,7 @@ class PetivityBackend:
         self.start_http()
         self.live.start()
         self.recorder.start()
+        self.notifier.start()
         signal.signal(signal.SIGINT, self._handle_signal)
         signal.signal(signal.SIGTERM, self._handle_signal)
 
@@ -1295,6 +1376,7 @@ class PetivityBackend:
         except Exception:  # noqa: BLE001
             pass
         self._connected = False
+        self.notifier.close()
         self.recorder.close()
         self.live.close()
         if self.httpd is not None:

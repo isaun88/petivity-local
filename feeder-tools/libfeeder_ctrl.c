@@ -1,21 +1,39 @@
 /* libfeeder_ctrl.c - tiny preload shim for /userdata/feeder-local (uClibc-ng, ARM).
  *
- * Purpose: give the local backend (on the LAN server) on-demand control of the
- * feeder's built-in RTSP server (rtsp_demo on :554/live/0) without touching the
- * stock application logic. The shim starts a worker thread that long-polls the
- * backend once per ~0.7 s over the already-allowed feeder -> server HTTP path:
+ * Purpose: local backend control of a few feeder behaviours without touching
+ * the stock application logic:
  *
- *   GET http://<backend>/feeder/rtsp/poll?cur=<0|1>&ret=<last ret>
- *   -> response body "1" (run RTSP) or "0" (stop RTSP)
+ *  - On-demand RTSP (built-in rtsp_demo on :554/live/0): worker thread
+ *    long-polls the backend over the already-allowed feeder -> server HTTP path
  *
- * and calls the feeder's internal functions:
- *   rtsp_start(video=1, audio=0)   (Ghidra 0xe0614 -> ELF vaddr 0xd0614)
- *   rtsp_stop()                    (Ghidra 0xe0cf8 -> ELF vaddr 0xd0cf8)
- * in the main executable's PIE image.
+ *      GET http://<backend>/feeder/rtsp/poll?cur=<0|1>&ret=<last ret>
+ *      -> "1" or "0" (legacy 1-char answer), optional trailing ints:
+ *         "<rtsp> <quiet_ir> <recording_led>\n"
  *
- * The backend keeps desired=1 only while a live viewer (MJPEG proxy / snapshot)
- * is active (plus a short idle grace period), so RTSP never holds the camera
- * permanently and stock PIR/event recording resumes when nobody is watching.
+ *    and calls the feeder's internal functions
+ *      rtsp_start(video=1, audio=0)   (Ghidra 0xe0614 -> ELF vaddr 0xd0614)
+ *      rtsp_stop()                    (Ghidra 0xe0cf8 -> ELF vaddr 0xd0cf8)
+ *    in the main executable's PIE image.
+ *
+ *  - Video quality: patches encoder profile 0 (the profile the RTSP and
+ *    stock recording paths use; a 12-word table in writable .data at PIE +
+ *    0x21f074) to a higher bitrate / tighter QP ceiling. Configurable with
+ *    "video_kbps=1200" in /userdata/feeder_ctrl.conf.
+ *
+ *  - Quiet IR: the IR-cut filter solenoid (GPIO 40 = day, 41 = night) clicks
+ *    whenever the firmware pulses it. Stock firmware pulses it on every camera
+ *    open (auto day/night) and again on every close (forced day). uClibc-ng
+ *    ignores LD_PRELOAD overrides of libc open/write, so instead we hook the
+ *    feeder's own GPIO helper FUN_00084498(gpio, value) in memory (absolute
+ *    jump + relocated-prologue trampoline). With quiet mode enabled (backend
+ *    flag, default on) we mirror the camera LED state (GPIO 58) and IR-cut
+ *    position, let only real day<->night changes through while the camera is
+ *    open, and suppress the close-time reset pulse. The IR fill light (GPIO
+ *    100) is untouched.
+ *
+ *  - Recording indicator: while the backend says a recording is active, the
+ *    camera LED (GPIO 58, single green LED) fades in/out with software PWM.
+ *    It is restored to the feeder's own on/off state afterwards.
  *
  * Build: see build-feeder-ctrl.ps1. Only raw syscalls + uClibc pthread_create
  * (resolved from the already-loaded libc.so.0 at runtime).
@@ -51,6 +69,9 @@ static long s_connect(long fd, const void *addr, long len) { return sc6(283, fd,
 static long s_recv(long fd, void *buf, long n, long flags) { return sc6(291, fd, (long)buf, n, flags, 0, 0); }
 static long s_setsockopt(long fd, long level, long opt, const void *val, long len) { return sc6(294, fd, level, opt, (long)val, len, 0); }
 static long s_nanosleep(long sec, long nsec) { long ts[2]; ts[0] = sec; ts[1] = nsec; return sc6(162, (long)ts, 0, 0, 0, 0, 0); }
+static long s_mmap2(long addr, long len, long prot, long flags, long fd, long offset) { return sc6(192, addr, len, prot, flags, fd, offset); }
+static long s_mprotect(long addr, long len, long prot) { return sc6(125, addr, len, prot, 0, 0, 0); }
+static void s_cacheflush(long start, long end) { sc6(0xf0002, start, end, 0, 0, 0, 0); }
 
 /* uClibc libc.so.0 symbol (already loaded by feeder-local) */
 extern int pthread_create(unsigned int *thread, const void *attr, void *(*start_routine)(void *), void *arg);
@@ -163,36 +184,58 @@ struct sockaddr_in {
     u8 sin_addr[4];
     u8 zero[8];
 };
-/* Documentation placeholder; override in /userdata/feeder_ctrl.conf (IP:PORT). */
 static u8 g_ip[4] = { 192, 0, 2, 10 };
 static u16 g_port = 8099;
+static int g_video_kbps = 1200; /* encoder profile 0 target (kbps) */
+
+static void parse_kbps(const char *buf) {
+    for (long i = 0; buf[i]; i++) {
+        if (starts_with(buf + i, "video_kbps=")) {
+            const char *p = buf + i + 11;
+            int v = 0, any = 0;
+            while (*p >= '0' && *p <= '9') {
+                v = v * 10 + (*p - '0');
+                p++; any = 1;
+                if (v > 100000) break;
+            }
+            if (any) {
+                if (v < 400) v = 400;
+                if (v > 4000) v = 4000;
+                g_video_kbps = v;
+            }
+        }
+    }
+}
 
 static void load_config(void) {
     long fd = s_open("/userdata/feeder_ctrl.conf", 0, 0);
     if (fd < 0) return;
-    char buf[96]; long n = s_read(fd, buf, sizeof(buf) - 1); s_close(fd);
+    char buf[256]; long n = s_read(fd, buf, sizeof(buf) - 1); s_close(fd);
     if (n <= 0) return;
     buf[n] = 0;
-    /* skip whitespace */
+    parse_kbps(buf);
+    /* first token: backend IP[:PORT] */
     char *p = buf;
     while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-    int oct[4];
-    for (int i = 0; i < 4; i++) {
-        if (*p < '0' || *p > '9') return;
+    int oct[4]; int ok = 1;
+    for (int i = 0; i < 4 && ok; i++) {
+        if (*p < '0' || *p > '9') { ok = 0; break; }
         int v = 0;
         while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; }
-        if (v > 255) return;
+        if (v > 255) { ok = 0; break; }
         oct[i] = v;
-        if (i < 3) { if (*p != '.') return; p++; }
+        if (i < 3) { if (*p != '.') { ok = 0; break; } p++; }
     }
-    for (int i = 0; i < 4; i++) g_ip[i] = (u8)oct[i];
+    if (!ok) return;
     while (*p == ' ' || *p == '\t') p++;
+    int port = 0;
     if (*p == ':') {
         p++;
-        int port = 0; int any = 0;
+        int any = 0;
         while (*p >= '0' && *p <= '9') { port = port * 10 + (*p - '0'); p++; any = 1; }
         if (any && port > 0 && port < 65536) g_port = (u16)port;
     }
+    for (int i = 0; i < 4; i++) g_ip[i] = (u8)oct[i];
 }
 
 static long append_str(char *buf, long pos, long cap, const char *s) {
@@ -210,9 +253,11 @@ static long append_uint(char *buf, long pos, long cap, long v) {
     return pos;
 }
 
-/* Returns 1 if response parsed, 0 on error. *want = -1 unknown, 0 stop, 1 run. */
-static int http_poll(int cur, int ret, int *want) {
-    *want = -1;
+/* Returns 1 if response parsed, 0 on error.
+ * *want = 0/1 (RTSP demand); *quiet, *rec = -1 when the backend did not send
+ * the optional flags (older backend / short answer). */
+static int http_poll(int cur, int ret, int *want, int *quiet, int *rec) {
+    *want = 0; *quiet = -1; *rec = -1;
     long fd = s_socket(2 /*AF_INET*/, 1 /*SOCK_STREAM*/, 0);
     if (fd < 0) return 0;
     long tv[4] = { 2, 0, 2, 0 }; /* tv_sec, tv_usec for SO_RCVTIMEO (20), SO_SNDTIMEO (21) */
@@ -254,8 +299,180 @@ static int http_poll(int cur, int ret, int *want) {
     i = body;
     while (i < total && (resp[i] == ' ' || resp[i] == '\r' || resp[i] == '\n' || resp[i] == '\t')) i++;
     if (i >= total) return 0;
-    if (resp[i] == '1') { *want = 1; return 1; }
-    if (resp[i] == '0') { *want = 0; return 1; }
+    int first = 0, any = 0;
+    while (i < total && resp[i] >= '0' && resp[i] <= '9') { first = first * 10 + (resp[i] - '0'); i++; any = 1; }
+    if (!any) return 0;
+    *want = first ? 1 : 0;
+    int vals[2] = { -1, -1 };
+    for (int k = 0; k < 2; k++) {
+        while (i < total && (resp[i] == ' ' || resp[i] == '\t')) i++;
+        int v = 0, a = 0;
+        while (i < total && resp[i] >= '0' && resp[i] <= '9') { v = v * 10 + (resp[i] - '0'); i++; a = 1; }
+        if (!a) break;
+        vals[k] = v ? 1 : 0;
+    }
+    *quiet = vals[0];
+    *rec = vals[1];
+    return 1;
+}
+
+/* ------------------------------------------------------ encoder profile patch */
+/* Runtime (PIE base + 0x21f074) = writable .data table of 3 profiles x 12 u32:
+ *   [0] bitrate param (kbps = v*3000/10000), [1] min bitrate param,
+ *   [2] GOP seconds (frames = v*24), [3]/[4] unused here,
+ *   [5] frame min I QP, [6] frame min P QP, [7] frame max I QP, [8] frame max P QP,
+ *   [9] H264 trans mode, [10] deBreath enable, [11] deBreath strength.
+ * RTSP and stock recording both call venc_h264_init(0) -> entry 0. */
+#define VIDEO_PROFILE0_OFF 0x0021f074u
+static void patch_video_profile(u32 base) {
+    volatile u32 *t = (volatile u32 *)(base + VIDEO_PROFILE0_OFF);
+    u32 kbps = (u32)g_video_kbps;
+    if (kbps < 400) kbps = 400;
+    if (kbps > 4000) kbps = 4000;
+    u32 p0 = (kbps * 10000u) / 3000u;
+    u32 min_kbps = (kbps * 40u) / 100u;
+    u32 p1 = (min_kbps * 10000u) / 3000u;
+    t[0] = p0;      /* target = max bitrate (kbps) */
+    t[1] = p1;      /* min bitrate */
+    t[2] = 1;       /* GOP 1 s (24 frames) */
+    t[5] = 21;      /* frame min I QP  (stock 27) */
+    t[6] = 22;      /* frame min P QP  (stock 28) */
+    t[7] = 30;      /* frame max I QP  (stock 36) */
+    t[8] = 36;      /* frame max P QP  (stock 42) */
+    u32 rb = (t[0] * 3000u) / 10000u;
+    log_int("video profile 0 bitrate kbps=", (long)rb);
+}
+
+/* ------------------------------------------- GPIO hook (firmware function) */
+/* uClibc-ng does not interpose libc open/write via LD_PRELOAD, so instead we
+ * hook the feeder's own GPIO helper FUN_00084498(gpio, value) -> bool
+ * (Ghidra 0x84498 -> ELF vaddr 0x74498; every GPIO write in feeder goes
+ * through it). Its first two instructions are a non-PC-relative prologue:
+ *   push {r4, r11, lr} ; add r11, sp, #8
+ * We copy those into a RWX trampoline and replace the entry with an absolute
+ * jump to hook_gpio_set(), which tracks the camera LED / IR-cut writes,
+ * suppresses redundant IR-cut pulses in quiet mode, and forwards everything
+ * else to the original function through the trampoline. */
+#define GPIO_SET_OFF 0x00074498u
+
+static volatile int g_quiet = 1;       /* quiet IR mode (backend flag, default on) */
+static volatile int g_ir_state = -1;   /* IR-cut position: -1 unknown, 0 night, 1 day */
+static volatile int g_led_cmd = 0;     /* feeder's last camera LED (gpio58) value */
+static volatile int g_rec_fade = 0;    /* backend says recording is active */
+static long (*g_gpio_set_orig)(int gpio, int val) = 0;
+
+static void log_ir_quiet(const char *what, int req) {
+    char b[112]; long p = 0;
+    p = append_str(b, p, sizeof(b), "ir quiet: ");
+    p = append_str(b, p, sizeof(b), what);
+    p = append_str(b, p, sizeof(b), req ? " day" : " night");
+    p = append_str(b, p, sizeof(b), " (state=");
+    p = append_str(b, p, sizeof(b), g_ir_state < 0 ? "?" : (g_ir_state ? "day" : "night"));
+    p = append_str(b, p, sizeof(b), " led=");
+    p = append_str(b, p, sizeof(b), g_led_cmd ? "on" : "off");
+    p = append_str(b, p, sizeof(b), ")\n");
+    log_str(b);
+}
+
+/* 1 = let the IR-cut write through, 0 = swallow it (still reports success).
+ * GPIO 40 '1' pulses the filter to day, GPIO 41 '1' pulses it to night; the
+ * firmware always follows with '0' writes to release the coil. */
+static int ir_allow_write(int gpio, int bit) {
+    if (!bit) return 1; /* coil release / '0' writes always pass */
+    int req = (gpio == 40) ? 1 : 0;
+    if (!g_quiet) {
+        g_ir_state = req;
+        return 1;
+    }
+    /* Camera closed (LED off): this is the close-time/init forced-day pulse or
+     * a force-close reset; the next open applies the sensor-selected mode. */
+    if (!g_led_cmd) { log_ir_quiet("suppress", req); return 0; }
+    if (g_ir_state == req) { log_ir_quiet("suppress", req); return 0; }
+    g_ir_state = req;
+    log_ir_quiet("allow", req);
+    return 1;
+}
+
+static long hook_gpio_set(int gpio, int val) {
+    if (!g_gpio_set_orig) return 1;
+    if (gpio == 58) {
+        g_led_cmd = val ? 1 : 0;
+    } else if (gpio == 40 || gpio == 41) {
+        if (!ir_allow_write(gpio, val ? 1 : 0)) return 1; /* pretend success */
+    }
+    return g_gpio_set_orig(gpio, val);
+}
+
+static int install_gpio_hook(u32 base) {
+    u32 fn = base + GPIO_SET_OFF;
+    long page = s_mmap2(0, 4096, 7 /*RWX*/, 0x22 /*PRIVATE|ANON*/, -1, 0);
+    /* Valid 32-bit user addresses can look negative as signed long; mmap
+     * errors are -1..-4095 (i.e. 0xfffff001..0xffffffff unsigned). */
+    if ((unsigned long)page >= 0xfffff000u) {
+        log_str("gpio hook: mmap failed\n");
+        return 0;
+    }
+    volatile u32 *tr = (volatile u32 *)page;
+    tr[0] = 0xE92D4810u; /* push {r4, r11, lr} */
+    tr[1] = 0xE28DB008u; /* add r11, sp, #8 */
+    tr[2] = 0xE51FF004u; /* ldr pc, [pc, #-4] */
+    tr[3] = fn + 8;      /* -> original body after the relocated prologue */
+    s_cacheflush(page, page + 16);
+    g_gpio_set_orig = (long (*)(int, int))page;
+
+    u32 pg = fn & ~4095u;
+    if (s_mprotect(pg, 4096, 7 /*RWX*/) != 0) { log_str("gpio hook: mprotect failed\n"); return 0; }
+    volatile u32 *ins = (volatile u32 *)fn;
+    ins[0] = 0xE51FF004u;                /* ldr pc, [pc, #-4] */
+    ins[1] = (u32)(unsigned long)&hook_gpio_set;
+    s_cacheflush(fn, fn + 8);
+    s_mprotect(pg, 4096, 5 /*R|X*/);
+    return 1;
+}
+
+/* ----------------------------------------------------- recording LED fade thread */
+static void led_hw_write(int on) {
+    long fd = s_open("/sys/class/gpio/gpio58/value", 1 /*O_WRONLY*/, 0);
+    if (fd < 0) return;
+    char c = on ? '1' : '0';
+    s_write(fd, &c, 1);
+    s_close(fd);
+}
+
+static void *fade_worker(void *arg) {
+    (void)arg;
+    int was = 0;
+    for (;;) {
+        if (!g_rec_fade || g_led_cmd != 1) {
+            if (was) {
+                led_hw_write(g_led_cmd ? 1 : 0);
+                log_str("led fade: stop\n");
+                was = 0;
+            }
+            sleep_ms(30);
+            continue;
+        }
+        if (!was) { was = 1; log_str("led fade: start\n"); }
+        /* 2.0 s breathing cycle: 0.8 s fade in, 0.2 s hold, 0.8 s fade out, 0.2 s off.
+         * PWM at 100 Hz (10 ms tick, 1 ms resolution) via the sysfs value file. */
+        for (int t = 0; t < 2000; t += 10) {
+            if (!g_rec_fade || g_led_cmd != 1) break;
+            int bright;
+            if (t < 800) bright = (t * 100) / 800;
+            else if (t < 1000) bright = 100;
+            else if (t < 1800) bright = ((1800 - t) * 100) / 800;
+            else bright = 0;
+            int on_ms = (bright * 10 + 50) / 100;
+            if (on_ms >= 10) {
+                led_hw_write(1); sleep_ms(10);
+            } else if (on_ms <= 0) {
+                led_hw_write(0); sleep_ms(10);
+            } else {
+                led_hw_write(1); sleep_ms(on_ms);
+                led_hw_write(0); sleep_ms(10 - on_ms);
+            }
+        }
+    }
     return 0;
 }
 
@@ -266,25 +483,36 @@ static int http_poll(int cur, int ret, int *want) {
 static void *worker(void *arg) {
     (void)arg;
     log_str("worker started\n");
-    sleep_ms(20000); /* give feeder-local time to finish boot initialisation */
+    unsigned int fade_tid = 0;
+    pthread_create(&fade_tid, 0, fade_worker, 0);
     load_config();
     u32 base = 0;
-    for (int i = 0; i < 120 && !base; i++) {
+    for (int i = 0; i < 480 && !base; i++) {
         base = find_main_base();
-        if (!base) sleep_ms(1000);
+        if (!base) sleep_ms(250);
     }
     if (!base) { log_str("main base not found\n"); return 0; }
     log_str("base found\n");
+    if (install_gpio_hook(base)) log_str("gpio hook installed\n");
+    else log_str("gpio hook FAILED\n");
+    patch_video_profile(base);
+    log_int("video profile configured kbps=", g_video_kbps);
+    sleep_ms(20000); /* give feeder-local time to finish boot initialisation */
 
     int running = 0;
     int fail_count = 0;
     long last_ret = 0;
     int fail_logged = 0;
     for (;;) {
-        int want = -1;
-        if (http_poll(running, (int)last_ret, &want)) {
+        int want = -1, quiet = -1, rec = -1;
+        if (http_poll(running, (int)last_ret, &want, &quiet, &rec)) {
             fail_count = 0;
             fail_logged = 0;
+            if (quiet >= 0 && (quiet != 0) != (g_quiet != 0)) {
+                g_quiet = quiet ? 1 : 0;
+                log_str(g_quiet ? "quiet ir: enabled\n" : "quiet ir: disabled\n");
+            }
+            if (rec >= 0) g_rec_fade = rec ? 1 : 0;
             if (want == 1 && !running) {
                 long (*rtsp_start)(int, int) = (long (*)(int, int))(base + RTSP_START_OFF);
                 last_ret = rtsp_start(1, 0);

@@ -163,6 +163,22 @@
     </div>
   </section>
 
+  <section>
+    <h2>Notifications</h2>
+    <div class="panel">
+      <div class="row">
+        <span class="pill" id="notifPill"><span class="dot"></span><span id="notifPillText">disabled</span></span>
+        <span class="small" id="notifInfo">—</span>
+        <button id="btnNotifTest" disabled>Send Discord test</button>
+      </div>
+      <div class="small" style="margin-top:8px">
+        Alerts (jam, tipped over, food low/empty, AC power loss, low battery) and finished cat recordings are posted to the
+        Discord webhook configured in <code>.env</code> (<code>DISCORD_WEBHOOK_URL</code>). The camera's day/night filter click
+        is muted by the <b>Quiet IR</b> switch in Home Assistant (or <code>quiet_ir</code> in the state file).
+      </div>
+    </div>
+  </section>
+
   <section class="cols">
     <div class="panel">
       <h3>Feed controls</h3>
@@ -539,11 +555,33 @@
     }).join("");
   }
 
+  function renderNotifications() {
+    const n = state.notifications || {};
+    const on = !!n.enabled;
+    $("notifPill").className = "pill " + (on ? "online" : "");
+    $("notifPillText").textContent = on ? "enabled" : "disabled";
+    const bits = [];
+    if (on) {
+      bits.push("alerts " + (n.alerts_enabled ? "on" : "off"));
+      bits.push("recordings " + (n.recordings_enabled ? "on" : "off"));
+      bits.push(`sent ${n.sent || 0}`);
+      if (n.errors) bits.push(`errors ${n.errors}`);
+      if (n.queued) bits.push(`queued ${n.queued}`);
+      if (n.last_error) bits.push("last error: " + n.last_error);
+    } else {
+      bits.push("Set DISCORD_WEBHOOK_URL in .env and restart petivity-local");
+    }
+    $("notifInfo").textContent = bits.join(" · ");
+    $("notifInfo").className = n.last_error ? "small bad" : "small muted";
+    $("btnNotifTest").disabled = !on || notifBusy;
+  }
+
   function render() {
     if (!state) return;
     renderStatus();
     renderLive();
     renderRecordings();
+    renderNotifications();
     renderLastDispense();
     renderScheduleEditor(false);
     renderEvents();
@@ -567,6 +605,13 @@
   }
 
   // ---------------- actions ----------------
+  let notifBusy = false;
+  $("btnNotifTest").addEventListener("click", async () => {
+    notifBusy = true; renderNotifications();
+    try { await api("/api/notifications/test", {}); toast("Discord test notification queued"); await refresh(); }
+    catch (e) { toast("Discord test failed: " + e.message, true); }
+    finally { notifBusy = false; renderNotifications(); }
+  });
   $("btnFeed").addEventListener("click", async () => {
     const portion = clampUnits(Number($("portion").value));
     if (!confirm(`Dispense ${portionLabel(portion)} now?`)) return;

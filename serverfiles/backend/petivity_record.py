@@ -307,6 +307,11 @@ class PetivityRecorder:
             LOG.exception("recorder: scan recordings failed")
         return out
 
+    def recording_now(self) -> bool:
+        """Cheap check used by the feeder poll (no filesystem scan)."""
+        with self._cond:
+            return bool(self._recording)
+
     def status(self) -> dict[str, Any]:
         now_m = time.monotonic()
         now_w = time.time()
