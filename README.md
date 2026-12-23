@@ -218,9 +218,10 @@ resumes automatically.
 
 ## Portion sizes
 
-The feeder protocol only carries integer portion counts. Per Petivity's public
-product FAQ, the feeder dispenses **1/8 cup (12 g)** to **3/4 cup (72 g)** per
-meal in 1/8-cup steps, so each integer unit is **1/8 cup** (valid range 1–6):
+The feeder protocol only carries integer portion counts. Petivity's published
+product information lists a per-meal range of **1/8 cup (about 12 g)** up to
+**3/4 cup (about 72 g)** in 1/8-cup steps, so each integer unit is **1/8 cup**
+(valid range 1–6):
 
 | Units | Cups | Approx. grams |
 |---|---|---|
@@ -233,7 +234,8 @@ meal in 1/8-cup steps, so each integer unit is **1/8 cup** (valid range 1–6):
 
 The dashboard, HA number entity (`0.125`–`0.75` cups) and API enforce this
 range. Gram values are nominal — the portion mechanism is volumetric, so actual
-mass varies with kibble density (the official FAQ quotes ~12 g per 1/8 cup).
+mass varies with kibble density (roughly 12 g per 1/8 cup at the published
+reference).
 
 ## HTTP API / dashboard (`petivity-local` on port 8099)
 
@@ -306,5 +308,11 @@ upload handling. No feeder or network required.
   timeouts when WAN is blocked.
 - The local dashboard itself uses the MJPEG path (~22 fps); native ~24 fps
   H.264 is intended for Home Assistant (WebRTC/HLS) or direct RTSP clients.
+
+## License
+
+MIT — see [`LICENSE`](LICENSE). Third-party dependencies (PyAV, paho-mqtt,
+Pillow, Mosquitto, Home Assistant, etc.) are not bundled here and remain under
+their respective licenses.
 
 See `docs/PROTOCOL.md` for protocol and reverse-engineering notes.

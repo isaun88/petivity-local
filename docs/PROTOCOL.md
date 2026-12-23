@@ -51,8 +51,9 @@ included. Everything here is unofficial and firmware-version dependent.
   num:int}`; replacing the week replaces every day (omitted/empty days have no
   meals). Times are sorted/validated `00:00`–`23:59`.
 - `TZN` is an IANA timezone name.
-- `num` is the number of 1/8-cup units per meal, integer **1..6** (1/8 cup
-  ≈ 12 g .. 3/4 cup ≈ 72 g). The official Petivity FAQ quotes that range.
+- `num` is the number of 1/8-cup units per meal, integer **1..6**
+  (1/8 cup ≈ 12 g up to 3/4 cup ≈ 72 g). The published product guidance gives
+  this same 1/8–3/4 cup range.
 - The feeder echoes the accepted shadow as a d2c T=15 message.
 
 ### T=23 secure remote functions
@@ -128,8 +129,8 @@ cloud path uses AWS KVS WebRTC:
 
 - T=15 `num` and T=23 `DispenseNow fpar.portion` are integer counts of
   **1/8-cup units**.
-- Public Petivity product FAQ: the feeder dispenses "as little as 1/8 cup
-  (12 grams) and up to 3/4 cup (72 grams) in one meal".
+- Petivity's public product documentation lists a per-meal range from
+  1/8 cup (about 12 g) up to 3/4 cup (about 72 g), in 1/8-cup steps.
 - Valid range: 1..6 units (1/8, 1/4, 3/8, 1/2, 5/8, 3/4 cup). Mechanism is
   volumetric; gram values are nominal and depend on kibble density.
 - `petivity_proto.py` centralizes validation/conversion; HA number entity
