@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Petivity — Feeding schedule</title>
+<style>
+  :root { --bg:#0f1218; --panel:#171c25; --panel2:#1f2632; --border:#2a3342; --text:#e8edf5; --muted:#8c99ad;
+    --accent:#4da3ff; --accent2:#2f7dd1; --good:#3ddc97; --bad:#ff6b6b; --warn:#ffc857; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; padding:0; background:var(--bg); color:var(--text);
+    font:13px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
+  .wrap { max-width:780px; margin:0 auto; padding:14px 14px 24px; }
+  .head { display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px; margin-bottom:10px; }
+  .head h1 { font-size:16px; margin:0; }
+  .head .meta { color:var(--muted); font-size:12px; margin-left:auto; }
+  .pill { display:inline-flex; align-items:center; gap:6px; padding:3px 9px; border:1px solid var(--border);
+    border-radius:999px; background:var(--panel); font-size:11px; white-space:nowrap; }
+  .pill .dot { width:7px; height:7px; border-radius:50%; background:var(--muted); }
+  .pill.online .dot { background:var(--good); box-shadow:0 0 7px var(--good); }
+  .pill.offline .dot { background:var(--bad); }
+  .panel { background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:12px 14px; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  .tzrow { margin-bottom:8px; }
+  label { color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:.4px; }
+  input, select { background:#10151d; color:var(--text); border:1px solid var(--border); border-radius:7px;
+    padding:5px 7px; font:inherit; }
+  input[type=time] { width:106px; }
+  input[type=text] { width:190px; }
+  select.portion { min-width:150px; }
+  button { background:var(--panel2); color:var(--text); border:1px solid var(--border); border-radius:8px;
+    padding:6px 10px; font:inherit; cursor:pointer; }
+  button:hover { border-color:var(--accent); }
+  button.primary { background:var(--accent2); border-color:var(--accent); color:#fff; font-weight:600; }
+  button.tiny { padding:3px 8px; font-size:12px; }
+  button.danger:hover { border-color:var(--bad); }
+  button:disabled { opacity:.5; cursor:default; }
+  .day { padding:8px 0; border-top:1px solid var(--border); }
+  .day:first-child { border-top:0; }
+  .day-head { display:flex; align-items:center; justify-content:space-between; margin-bottom:6px; }
+  .day-name { font-weight:600; font-size:13px; }
+  .entries { display:flex; flex-direction:column; gap:6px; }
+  .entry { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
+  .entry .lbl { color:var(--muted); font-size:10px; width:42px; text-transform:uppercase; letter-spacing:.3px; }
+  .entry .spacer { flex:1 1 auto; }
+  .empty-day { color:var(--muted); font-size:12px; padding:2px 0; }
+  .hint { color:var(--muted); font-size:11px; margin-top:8px; }
+  .hint.dirty { color:var(--warn); }
+  .hint.wait { color:var(--warn); }
+  .actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; align-items:center; }
+  .toast { position:fixed; right:12px; bottom:12px; z-index:20; max-width:340px; padding:9px 12px;
+    border-radius:9px; background:#1c2a3a; border:1px solid var(--accent); display:none; font-size:12px;
+    box-shadow:0 8px 24px rgba(0,0,0,.4); }
+  .toast.err { border-color:var(--bad); background:#35201f; }
+  .toast.show { display:block; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="head">
+    <h1>Feeding schedule</h1>
+    <span class="pill" id="onlinePill"><span class="dot"></span><span id="onlineText">loading…</span></span>
+    <span class="pill" id="nextFeedPill">Next: —</span>
+    <span class="meta" id="updatedText"></span>
+  </div>
+  <div class="panel">
+    <div class="row tzrow">
+      <label for="tz">Timezone</label>
+      <input id="tz" type="text" size="22" placeholder="UTC" autocomplete="off" spellcheck="false">
+      <span class="hint" id="schedHint"></span>
+    </div>
+    <div id="scheduleEditor"></div>
+    <div class="actions">
+      <button class="primary" id="btnSaveSched">Save schedule to feeder</button>
+      <button id="btnReloadSched">Discard edits</button>
+      <button id="btnRefreshSched" title="Ask the feeder to report its current schedule">Refresh from feeder</button>
+    </div>
+    <div class="hint">
+      Saving replaces the <b>whole week</b>; days with no meals stay empty.
+      Each meal portion is selectable from 1/8 cup (≈12 g) to 3/4 cup (≈72 g) in 1/8-cup steps.
+      Times are in the feeder timezone above.
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const DAYS = ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"];
+  const PORTIONS = [
+    { units: 1, label: "1/8 cup (≈12 g)" },
+    { units: 2, label: "1/4 cup (≈24 g)" },
+    { units: 3, label: "3/8 cup (≈36 g)" },
+    { units: 4, label: "1/2 cup (≈48 g)" },
+    { units: 5, label: "5/8 cup (≈60 g)" },
+    { units: 6, label: "3/4 cup (≈72 g)" },
+  ];
+  const clampUnits = (n) => Math.max(1, Math.min(6, Math.round(Number(n) || 1)));
+  const hhmm = (t) => t && t.length === 4 ? `${t.slice(0,2)}:${t.slice(2)}` : (t || "00:00");
+  const toHHMM = (v) => (v || "00:00").replace(":", "").slice(0, 4).padEnd(4, "0");
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  function shadowKey(sh) {
+    try { return JSON.stringify({ tz: sh.TZN || "", sch: sh.SCH || {} }); } catch { return ""; }
+  }
+  let state = null;
+  let draft = {};
+  let dirty = false;
+  let loadedKey = null;
+  let awaitingShadowTs = null;
+  let toastTimer = null;
+
+  function toast(msg, isErr = false) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.className = "toast show" + (isErr ? " err" : "");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.className = "toast"; }, 4500);
+  }
+  function portionOptionsHtml(selected) {
+    const sel = clampUnits(selected);
+    return PORTIONS.map(p => `<option value="${p.units}"${p.units === sel ? " selected" : ""}>${esc(p.label)}</option>`).join("");
+  }
+  async function api(path, body) {
+    const res = await fetch(path, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {})
+    });
+    let data = {};
+    try { data = await res.json(); } catch {}
+    if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+  function newDraft(sh) {
+    const sch = (sh && sh.SCH) || {};
+    const d = {};
+    for (const day of DAYS) {
+      const list = Array.isArray(sch[day]) ? sch[day] : [];
+      d[day] = list.map(e => ({
+        time: hhmm(String(e.time || "0000")),
+        num: clampUnits(e.num)
+      }));
+    }
+    return d;
+  }
+  function renderEditor() {
+    const container = $("scheduleEditor");
+    container.innerHTML = DAYS.map(day => {
+      const entries = draft[day] || [];
+      const rows = entries.length ? entries.map((e, i) => `
+        <div class="entry">
+          <span class="lbl">Time</span>
+          <input type="time" data-day="${day}" data-idx="${i}" data-field="time" value="${esc(e.time)}">
+          <span class="lbl">Portion</span>
+          <select class="portion" data-day="${day}" data-idx="${i}" data-field="num">${portionOptionsHtml(e.num)}</select>
+          <span class="spacer"></span>
+          <button class="tiny danger" data-remove="${day}:${i}" title="Remove meal">✕</button>
+        </div>`).join("") : '<div class="empty-day">No meals scheduled</div>';
+      return `<div class="day">
+        <div class="day-head"><span class="day-name">${day}</span>
+          <button class="tiny" data-add="${day}">+ Add meal</button></div>
+        <div class="entries">${rows}</div>
+      </div>`;
+    }).join("");
+  }
+  function setHint() {
+    const el = $("schedHint");
+    if (dirty) { el.textContent = "Unsaved changes"; el.className = "hint dirty"; }
+    else if (awaitingShadowTs !== null) { el.textContent = "Waiting for feeder confirmation…"; el.className = "hint wait"; }
+    else { el.textContent = ""; el.className = "hint"; }
+  }
+  function render() {
+    if (!state) return;
+    const sh = state.shadow || {};
+    const key = shadowKey(sh);
+    if (!dirty && (loadedKey === null || key !== loadedKey)) {
+      const waiting = awaitingShadowTs !== null && (state.shadow_ts || 0) === awaitingShadowTs;
+      if (!waiting) {
+        draft = newDraft(sh);
+        loadedKey = key;
+        awaitingShadowTs = null;
+        $("tz").value = sh.TZN || "";
+        renderEditor();
+      }
+    }
+    const pill = $("onlinePill");
+    pill.className = "pill " + (state.feeder_online ? "online" : "offline");
+    $("onlineText").textContent = state.feeder_online ? "Feeder online" : "Feeder offline";
+    const nf = state.next_feed_ts ? new Date(state.next_feed_ts * 1000) : null;
+    $("nextFeedPill").textContent = nf ? "Next: " + nf.toLocaleString([], {weekday:"short", hour:"2-digit", minute:"2-digit"}) : "Next: —";
+    $("updatedText").textContent = "Updated " + (state.status_ts ? new Date(state.status_ts * 1000).toLocaleTimeString() : "—");
+    setHint();
+  }
+  async function refresh() {
+    try {
+      const res = await fetch("/api/state", { cache: "no-store" });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      state = await res.json();
+      render();
+    } catch (e) {
+      const pill = $("onlinePill");
+      pill.className = "pill offline";
+      $("onlineText").textContent = "Backend unreachable";
+    }
+  }
+  function onEditorInput(e) {
+    const day = e.target.getAttribute("data-day");
+    const idx = Number(e.target.getAttribute("data-idx"));
+    const field = e.target.getAttribute("data-field");
+    if (!day || !field || !draft[day] || !draft[day][idx]) return;
+    draft[day][idx][field] = field === "num" ? clampUnits(e.target.value) : e.target.value;
+    if (!dirty) { dirty = true; setHint(); }
+  }
+  $("scheduleEditor").addEventListener("click", (e) => {
+    const addDay = e.target.getAttribute("data-add");
+    const rem = e.target.getAttribute("data-remove");
+    if (addDay) {
+      (draft[addDay] = draft[addDay] || []).push({ time: "08:00", num: 1 });
+      dirty = true; renderEditor(); setHint();
+    } else if (rem) {
+      const [day, idx] = rem.split(":");
+      (draft[day] || []).splice(Number(idx), 1);
+      dirty = true; renderEditor(); setHint();
+    }
+  });
+  $("scheduleEditor").addEventListener("input", onEditorInput);
+  $("scheduleEditor").addEventListener("change", onEditorInput);
+  $("tz").addEventListener("input", () => { dirty = true; setHint(); });
+  $("btnReloadSched").addEventListener("click", () => {
+    dirty = false; awaitingShadowTs = null; loadedKey = null;
+    if (state) {
+      draft = newDraft(state.shadow || {});
+      loadedKey = shadowKey(state.shadow || {});
+      $("tz").value = (state.shadow && state.shadow.TZN) || "";
+      renderEditor();
+    }
+    setHint();
+  });
+  $("btnRefreshSched").addEventListener("click", async () => {
+    try { await api("/api/request_shadow", {}); toast("Requested current schedule from feeder"); }
+    catch (e) { toast("Refresh failed: " + e.message, true); }
+  });
+  $("btnSaveSched").addEventListener("click", async () => {
+    if (!state) return;
+    const tz = $("tz").value.trim() || (state.shadow && state.shadow.TZN) || "UTC";
+    const sch = {};
+    for (const day of DAYS) {
+      sch[day] = (draft[day] || []).map(e => ({ time: toHHMM(e.time), num: clampUnits(e.num) }));
+    }
+    const body = { V: (state.shadow && state.shadow.V) || "1.1.1", TZN: tz, SCH: sch };
+    $("btnSaveSched").disabled = true;
+    try {
+      await api("/api/schedule", body);
+      toast("Schedule sent to feeder — waiting for confirmation");
+      dirty = false;
+      awaitingShadowTs = state.shadow_ts || 0;
+      loadedKey = shadowKey(state.shadow || {});
+      setHint();
+      setTimeout(refresh, 1500);
+    } catch (e) { toast("Schedule save failed: " + e.message, true); }
+    finally { $("btnSaveSched").disabled = false; }
+  });
+  refresh();
+  setInterval(refresh, 2000);
+})();
+</script>
+</body>
+</html>

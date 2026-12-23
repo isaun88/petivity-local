@@ -98,6 +98,7 @@ import petivity_proto as proto  # noqa: E402
 import petivity_state as state_mod  # noqa: E402
 import petivity_ha as ha  # noqa: E402
 import petivity_live as live_mod  # noqa: E402
+import petivity_record as record_mod  # noqa: E402
 import petivity_backend as backend  # noqa: E402
 
 
@@ -342,6 +343,75 @@ def test_live_manager_native_demand() -> None:
         lv._demand_until = time.monotonic() - 0.01
     assert lv.shim_poll(1, 0) == 0
 
+    # recorder holds keep RTSP alive independently of live viewers
+    lv.register_recorder_hold()
+    assert lv.shim_poll(0, 0) == 1
+    assert lv.status()["recorder_holds"] == 1
+    lv.unregister_recorder_hold()
+    with lv._cond:
+        lv._demand_until = 0.0
+    assert lv.shim_poll(0, 0) == 0
+    assert lv.status()["recorder_holds"] == 0
+
+
+def test_recorder_watch_and_retention() -> None:
+    class FakeLive:
+        rtsp_url = "rtsp://192.0.2.20:554/live/0"
+        def __init__(self) -> None:
+            self.holds = 0
+        def register_recorder_hold(self) -> None:
+            self.holds += 1
+        def unregister_recorder_hold(self) -> None:
+            self.holds -= 1
+        def wait_rtsp_ready(self, timeout: float = 0.01) -> bool:
+            return False
+
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        live = FakeLive()
+        rec = record_mod.PetivityRecorder(live, d, enabled=True, retention_days=7.0, max_clips=100)
+        # trigger/watch bookkeeping works without loading the detector/thread
+        rec._ready = True
+        t0 = time.monotonic()
+        rec.notify("pir")
+        with rec._cond:
+            assert rec._watch_until >= t0 + rec.pir_watch - 0.5
+            assert "pir" in rec._watch_reasons
+        first_until = rec._watch_until
+        rec.notify("dispense")
+        with rec._cond:
+            assert rec._watch_until > first_until
+            assert rec._watch_reasons == {"pir", "dispense"}
+        st = rec.status()
+        assert st["state"] == "watching" and st["ready"] is True
+        assert st["last_trigger"]["reason"] == "dispense"
+
+        # retention by age
+        now = time.time()
+        def add_clip(name: str, end_ts: float, size: int = 2048) -> None:
+            (d / f"{name}.mp4").write_bytes(b"x" * size)
+            meta = {
+                "filename": f"{name}.mp4", "start_ts": end_ts - 5.0, "end_ts": end_ts,
+                "duration": 5.0, "bytes": size, "triggers": ["pir", "cat_detected"],
+                "max_cat_score": 0.42,
+            }
+            (d / f"{name}.json").write_text(json.dumps(meta), encoding="utf-8")
+        add_clip("20200101-000000", now - 8 * 86400)
+        add_clip("20200102-000000", now - 6 * 86400)
+        add_clip("20200103-000000", now - 3600)
+        deleted = rec.purge()
+        assert deleted == ["20200101-000000.mp4"], deleted
+        assert not (d / "20200101-000000.mp4").exists() and not (d / "20200101-000000.json").exists()
+        # retention by max clips (oldest first)
+        rec.max_clips = 2
+        add_clip("20200104-000000", now - 60)
+        deleted = rec.purge()
+        assert deleted == ["20200102-000000.mp4"], deleted
+        recs = rec.list_recordings()
+        assert [r["filename"] for r in recs] == ["20200104-000000.mp4", "20200103-000000.mp4"]
+        assert recs[0]["url"] == "/recordings/20200104-000000.mp4"
+        assert rec.status()["recordings_count"] == 2 and rec.status()["recordings_bytes"] == 4096
+
 
 class FakeMsg:
     def __init__(self, topic, payload, qos=1, retain=False):
@@ -479,6 +549,14 @@ def test_backend_message_and_http() -> None:
             s = json.loads(data)
             assert s["feed_portion"] == 4 and s["feed_cups"] == 0.5 and s["feed_label"] == "1/2 cup (≈48 g)"
             assert len(s["portion_options"]) == 6 and s["portion_options"][5]["cups"] == 0.75
+            assert "recorder" in s and isinstance(s["recordings"], list)
+            st, data = request("GET", "/api/recordings")
+            rj = json.loads(data)
+            assert st == 200 and rj["ok"] is True and "recorder" in rj and isinstance(rj["recordings"], list)
+            st, data = request("GET", "/recordings/nope.mp4")
+            assert st == 404
+            st, data = request("GET", "/schedule")
+            assert st == 200 and b"Feeding schedule" in data and b"Save schedule to feeder" in data
 
             # device HTTP upload via link path
             path = urllib.parse.urlsplit(link).path
@@ -518,6 +596,7 @@ def main() -> int:
         test_ha_payloads_and_discovery,
         test_live_manager_demand,
         test_live_manager_native_demand,
+        test_recorder_watch_and_retention,
         test_backend_message_and_http,
     ]
     for t in tests:

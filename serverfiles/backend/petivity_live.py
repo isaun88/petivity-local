@@ -65,6 +65,7 @@ class LiveVideoManager:
         self._viewers = 0           # MJPEG clients
         self._native_viewers = 0    # native MPEG-TS passthrough clients
         self._snapshot_waiters = 0  # active snapshot() calls needing JPEG decode
+        self._recorder_holds = 0    # recorder watch/record sessions keeping RTSP up
         self._demand_until = 0.0    # monotonic; RTSP idle/grace/snapshot demand
 
         # shim reporting (feeder side RTSP state)
@@ -122,6 +123,7 @@ class LiveVideoManager:
             self._viewers > 0
             or self._native_viewers > 0
             or self._snapshot_waiters > 0
+            or self._recorder_holds > 0
             or now < self._demand_until
         )
 
@@ -166,6 +168,7 @@ class LiveVideoManager:
                 "native_viewers": self._native_viewers,
                 "native_streams": native_streams,
                 "native_streams_opened": self._native_streams_opened,
+                "recorder_holds": self._recorder_holds,
                 "stream_open": stream_open,
                 "fps": round(fps, 2),
                 "frame_age": round(frame_age, 2) if frame_age is not None else None,
@@ -227,6 +230,20 @@ class LiveVideoManager:
             n = self._native_viewers
             self._cond.notify_all()
         LOG.info("live: native viewer connected (active=%d)", n)
+
+    def register_recorder_hold(self) -> None:
+        with self._cond:
+            self._recorder_holds += 1
+            n = self._recorder_holds
+            self._cond.notify_all()
+        LOG.info("live: recorder hold acquired (active=%d)", n)
+
+    def unregister_recorder_hold(self) -> None:
+        with self._cond:
+            self._recorder_holds = max(0, self._recorder_holds - 1)
+            n = self._recorder_holds
+            self._cond.notify_all()
+        LOG.info("live: recorder hold released (active=%d)", n)
 
     def unregister_native_viewer(self) -> None:
         with self._cond:

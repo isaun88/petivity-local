@@ -25,7 +25,8 @@ and get on-demand native 24 fps live video plus a local web dashboard.
   - Home Assistant MQTT Discovery: **24 entities** (sensors, binary sensors,
     feed-portion number in cups, Feed now / Prime / Refresh schedule buttons);
   - local web dashboard + JSON API (controls, schedule editor, events, uploads,
-    live camera, diagnostics).
+    live camera, recordings, diagnostics) and an embeddable `/schedule` editor
+    for Home Assistant dashboard cards.
 - **On-demand live video**:
   - reuses the stock feeder's built-in RTSP server (H.264 1280×720, ~24 fps),
     started/stopped with a tiny feeder-side preload shim;
@@ -36,6 +37,15 @@ and get on-demand native 24 fps live video plus a local web dashboard.
     Camera integrations;
   - auto-stops when nobody is watching so stock PIR / cat-visit camera
     monitoring resumes.
+- **Event recording (rolling clips)**:
+  - YOLOX ONNX cat-presence ensemble (Apache-2.0 models fetched separately, not
+    bundled);
+  - records H.264 packets unmodified to MP4 while a cat is detected after PIR,
+    dispense, or stock cat-detect image triggers; starts at the next keyframe,
+    stops after a no-cat grace period, and splits long visits;
+  - dashcam-style retention: clips older than `RECORD_RETENTION_DAYS` (default
+    7) or beyond `RECORD_MAX_CLIPS` (default 100) are removed oldest-first;
+  - inline playback in the dashboard Recordings panel and HTTP Range serving.
 - **Accurate portion sizes**: 1/8-cup units (official 1/8 cup ≈ 12 g up to
   3/4 cup ≈ 72 g per meal), surfaced in cups/grams in the dashboard and HA.
 
@@ -77,16 +87,19 @@ serverfiles/                 server stack (copy/deploy as needed)
   scripts/
     setup.sh                 generate .env, certs, mosquitto passwd
     gen-certs.sh             compact local EC CA + server certificate
+    fetch-detector.sh        fetch + sha256-verify YOLOX ONNX detector models
   backend/
-    Dockerfile, requirements.txt
+    Dockerfile, requirements.txt (paho-mqtt, av, pillow, numpy, opencv-headless)
     petivity_proto.py        MQTT/JWT/schedule/upload helpers + portion units
     petivity_state.py        persisted state + next-feed calculation
     petivity_ha.py           HA MQTT Discovery + state payloads
     petivity_live.py         on-demand MJPEG + native TS view accounting
+    petivity_record.py       YOLOX cat detector + MP4 event recorder + retention
     petivity_backend.py      MQTT bridge, upload server, HTTP dashboard/API
     petivity_cli.py          ping / prime / dispense / schedule CLI
     schedule.sample.json     fictional 7-day sample schedule (UTC)
     web/index.html           local dashboard (vanilla JS/CSS, no external assets)
+    web/schedule.html        compact schedule editor for HA iframe cards (/schedule)
   tests/selftest.py          offline tests (paho MQTT stubbed), no hardware needed
 feeder-tools/                build/apply tools for the feeder side
   libfeeder_ctrl.c           preloaded uClibc shim (RTSP control polling)
@@ -117,6 +130,7 @@ tests. Run on a server reachable from your feeder on the IoT VLAN.
    ```bash
    cd serverfiles
    bash scripts/setup.sh          # generates .env defaults, local CA/server cert, Mosquitto passwd
+   bash scripts/fetch-detector.sh # downloads YOLOX models to /srv/docker/data/petivity/models (Apache-2.0)
    docker compose up -d --build
    curl http://<server-ip>:8099/healthz
    ```
@@ -216,6 +230,35 @@ the last viewer leaves; HA's stream worker/go2rtc can keep its source open up
 to ~30 s extra, after which RTSP stops and stock PIR/cat-visit monitoring
 resumes automatically.
 
+### Schedule editor in HA views
+
+Add a Webpage card (Lovelace `iframe`) to any view:
+
+```yaml
+type: iframe
+url: http://<server-ip>:8099/schedule
+aspect_ratio: 75%
+```
+
+`/schedule` is a compact standalone version of the dashboard editor (7 days +
+timezone, add/remove meals, 1/8–3/4 cup portion selects, save/discard/refresh,
+waits for feeder shadow confirmation). No HA login or custom component needed.
+An HTTPS HA dashboard will block an HTTP iframe (mixed content); use local HTTP
+HA access or put HTTPS in front of `petivity-local`.
+
+### Event recordings
+
+Recordings are viewed in the dashboard **Recordings** panel (inline MP4 player)
+or via `GET /api/recordings` / `GET /recordings/<timestamp>.mp4` (HTTP Range
+supported). They are not exposed as HA MQTT entities.
+
+Recorder behavior: PIR motion, dispense, or image-upload triggers open a short
+watch window; the backend
+holds the RTSP stream, decodes/scores frames with the YOLOX cat ensemble, and
+copies H.264 packets into an MP4 while a cat is detected. Stops after 6 s with
+no cat; long visits split at 300 s; retention removes clips older than 7 days
+or beyond 100 clips, oldest first.
+
 ## Portion sizes
 
 The feeder protocol only carries integer portion counts. Petivity's published
@@ -241,18 +284,22 @@ reference).
 
 Open `http://<server-ip>:8099/` for the dashboard:
 
-- Status cards, Live camera (Watch live MJPEG, Stop, Snapshot), Feed portion
-  select in cups, Feed now / Prime / Refresh schedule, 7-day schedule editor,
-  recent events, uploads gallery, raw diagnostics.
+- Status cards, Live camera (Watch live MJPEG, Stop, Snapshot), Recordings
+  gallery, Feed portion select in cups, Feed now / Prime / Refresh schedule,
+  7-day schedule editor, recent events, uploads gallery, raw diagnostics.
 
 | Method | Path | Purpose |
 |---|---|---|
+| GET | `/` | local dashboard |
+| GET | `/schedule` | compact schedule editor (embeddable in HA iframe card) |
 | GET | `/healthz` | liveness, counters, feeder online |
-| GET | `/api/state` | persisted state + live status |
+| GET | `/api/state` | persisted state + live/recorder status + recent recordings |
 | GET | `/api/live/status` | live state, MJPEG/native viewers, shim state, fps/errors |
 | GET | `/api/live/stream.mjpg` | MJPEG (`multipart/x-mixed-replace`) |
 | GET | `/api/live/native.ts` | H.264 passthrough as HTTP MPEG-TS (no re-encode) |
 | GET | `/api/live/snapshot.jpg[?timeout=15]` | one JPEG frame |
+| GET | `/api/recordings` | recorder status + clip metadata list |
+| GET | `/recordings/<file>.mp4` | recorded clip (Range / seeking supported) |
 | GET | `/feeder/rtsp/poll?cur=0\|1&ret=N` | feeder shim poll; returns `0`/`1` |
 | GET | `/uploads/<OT>/<file>` | stored uploads |
 | POST | `/api/feed` `{"cups": 0.125..0.75}` or `{"portion": 1..6}` | DispenseNow |
@@ -263,7 +310,13 @@ Open `http://<server-ip>:8099/` for the dashboard:
 Environment variables (defaults shown): `ENABLE_LIVE_VIDEO=true`,
 `FEEDER_RTSP_URL=rtsp://192.0.2.20:554/live/0`, `LIVE_IDLE_STOP=8`,
 `LIVE_FPS=24` (1–30), `LIVE_JPEG_QUALITY=76`, `LIVE_MAX_WIDTH=0`,
-`LIVE_SHIM_TIMEOUT=5`, `ENABLE_UPLOAD_RESPONDER=true`.
+`LIVE_SHIM_TIMEOUT=5`, `ENABLE_UPLOAD_RESPONDER=true`,
+`ENABLE_RECORDING=true`,
+`RECORD_MODEL_SPECS=/data/models/yolox_nano.onnx@416,/data/models/yolox_tiny.onnx@416,/data/models/yolox_s.onnx@640`,
+`RECORD_CAT_CONFIDENCE=0.06`, `RECORD_DETECT_FPS=2`, `RECORD_STOP_GRACE=6`,
+`RECORD_PIR_WATCH=30`, `RECORD_DISPENSE_WATCH=90`,
+`RECORD_MIN_CLIP_SECONDS=2`, `RECORD_MAX_CLIP_SECONDS=300`,
+`RECORD_RETENTION_DAYS=7`, `RECORD_MAX_CLIPS=100`.
 
 ## Testing
 
@@ -273,8 +326,9 @@ python serverfiles/tests/selftest.py
 
 Offline self-test (stdlib + paho-mqtt stubbed): JWT/SRF and schedule/portion
 validation, upload links, state persistence and next-feed logic, HA discovery
-payloads, live demand accounting (MJPEG/native/snapshot), and the HTTP API with
-upload handling. No feeder or network required.
+payloads, live demand accounting (MJPEG/native/snapshot), recorder trigger and
+retention bookkeeping, and the HTTP API/schedule/recordings serving. No feeder
+or network required.
 
 ## Security and privacy
 
@@ -312,7 +366,9 @@ upload handling. No feeder or network required.
 ## License
 
 MIT — see [`LICENSE`](LICENSE). Third-party dependencies (PyAV, paho-mqtt,
-Pillow, Mosquitto, Home Assistant, etc.) are not bundled here and remain under
-their respective licenses.
+Pillow, OpenCV, NumPy, Mosquitto, Home Assistant, etc.) are not bundled here and
+remain under their respective licenses. The YOLOX ONNX detector models fetched
+by `scripts/fetch-detector.sh` are from Megvii YOLOX (Apache-2.0) and are not
+stored in this repository.
 
 See `docs/PROTOCOL.md` for protocol and reverse-engineering notes.

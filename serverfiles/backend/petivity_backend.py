@@ -66,6 +66,7 @@ from petivity_proto import (
 )
 from petivity_state import StateStore, decode_jwt_payload
 from petivity_live import LiveVideoManager
+from petivity_record import PetivityRecorder
 
 LOG = logging.getLogger("petivity-local")
 TOPIC_RE = re.compile(r"^messages/([^/]+)/(\d+)/([^/]+)/(c2d|d2c)$")
@@ -101,6 +102,21 @@ class Settings:
     live_jpeg_quality: int = 76
     live_max_width: int = 0
     live_shim_timeout: float = 5.0
+    enable_recording: bool = True
+    record_model_specs: str = (
+        "/data/models/yolox_nano.onnx@416,"
+        "/data/models/yolox_tiny.onnx@416,"
+        "/data/models/yolox_s.onnx@640"
+    )
+    record_cat_confidence: float = 0.06
+    record_detect_fps: float = 2.0
+    record_stop_grace: float = 6.0
+    record_pir_watch: float = 30.0
+    record_dispense_watch: float = 90.0
+    record_min_clip_seconds: float = 2.0
+    record_max_clip_seconds: float = 300.0
+    record_retention_days: float = 7.0
+    record_max_clips: int = 100
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -140,6 +156,20 @@ class Settings:
             live_jpeg_quality=int(os.environ.get("LIVE_JPEG_QUALITY", "76")),
             live_max_width=int(os.environ.get("LIVE_MAX_WIDTH", "0")),
             live_shim_timeout=float(os.environ.get("LIVE_SHIM_TIMEOUT", "5")),
+            enable_recording=env_bool("ENABLE_RECORDING", True),
+            record_model_specs=os.environ.get(
+                "RECORD_MODEL_SPECS",
+                "/data/models/yolox_nano.onnx@416,/data/models/yolox_tiny.onnx@416,/data/models/yolox_s.onnx@640",
+            ),
+            record_cat_confidence=float(os.environ.get("RECORD_CAT_CONFIDENCE", "0.06")),
+            record_detect_fps=float(os.environ.get("RECORD_DETECT_FPS", "2")),
+            record_stop_grace=float(os.environ.get("RECORD_STOP_GRACE", "6")),
+            record_pir_watch=float(os.environ.get("RECORD_PIR_WATCH", "30")),
+            record_dispense_watch=float(os.environ.get("RECORD_DISPENSE_WATCH", "90")),
+            record_min_clip_seconds=float(os.environ.get("RECORD_MIN_CLIP_SECONDS", "2")),
+            record_max_clip_seconds=float(os.environ.get("RECORD_MAX_CLIP_SECONDS", "300")),
+            record_retention_days=float(os.environ.get("RECORD_RETENTION_DAYS", "7")),
+            record_max_clips=int(os.environ.get("RECORD_MAX_CLIPS", "100")),
         )
 
 
@@ -249,6 +279,9 @@ class RequestHandler(BaseHTTPRequestHandler):
         if path in ("/", "/index.html"):
             self._reply(200, self.app.index_html, "text/html; charset=utf-8")
             return
+        if path == "/schedule":
+            self._reply(200, self.app.schedule_html, "text/html; charset=utf-8")
+            return
         if path == "/favicon.ico":
             self._reply(204, b"", "image/x-icon")
             return
@@ -290,10 +323,104 @@ class RequestHandler(BaseHTTPRequestHandler):
         if path == "/api/live/snapshot.jpg":
             self._serve_live_snapshot(parsed)
             return
+        if path == "/api/recordings":
+            self._reply_json(
+                200,
+                {
+                    "ok": True,
+                    "recorder": self.app.recorder.status(),
+                    "recordings": self.app.recorder.list_recordings(limit=200),
+                },
+            )
+            return
+        if path.startswith("/recordings/"):
+            self._serve_recording(path[len("/recordings/"):])
+            return
         if path.startswith("/uploads/"):
             self._serve_upload(path[len("/uploads/"):])
             return
         self._reply(404, b"not found\n")
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        path = urllib.parse.urlsplit(self.path).path
+        if path.startswith("/recordings/"):
+            self._serve_recording(path[len("/recordings/"):], head_only=True)
+            return
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _serve_recording(self, rel: str, head_only: bool = False) -> None:
+        filename = urllib.parse.unquote(rel.split("/", 1)[0])
+        if not re.match(r"^[0-9A-Za-z][0-9A-Za-z._-]{0,120}\.mp4$", filename) or ".." in filename:
+            self._reply(404, b"not found\n")
+            return
+        base = (self.app.cfg.data_dir / "recordings").resolve()
+        target = (base / filename).resolve()
+        try:
+            target.relative_to(base)
+        except Exception:
+            self._reply(404, b"not found\n")
+            return
+        if not target.is_file():
+            self._reply(404, b"not found\n")
+            return
+        try:
+            size = target.stat().st_size
+        except OSError:
+            self._reply(404, b"not found\n")
+            return
+        start, end = 0, size - 1
+        status = 200
+        range_header = (self.headers.get("Range") or "").strip()
+        if range_header:
+            m = re.match(r"^bytes=(\d*)-(\d*)$", range_header)
+            if not m or (not m.group(1) and not m.group(2)):
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if m.group(1):
+                start = int(m.group(1))
+                end = int(m.group(2)) if m.group(2) else size - 1
+            else:
+                suffix = int(m.group(2))
+                start = max(0, size - suffix)
+                end = size - 1
+            if start >= size or end < start:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            end = min(end, size - 1)
+            status = 206
+        length = max(0, end - start + 1)
+        self.send_response(status)
+        self.send_header("Content-Type", "video/mp4")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        if head_only or length == 0:
+            return
+        try:
+            with open(target, "rb") as fh:
+                fh.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = fh.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
 
     def _handle_rtsp_poll(self, parsed: urllib.parse.SplitResult) -> None:
         qs = urllib.parse.parse_qs(parsed.query)
@@ -681,6 +808,8 @@ class RequestHandler(BaseHTTPRequestHandler):
         )
         app.state.add_upload(ot, dest.name, length, f"/uploads/{ot}/{dest.name}")
         app.on_state_changed()
+        if ot == "Image":
+            app.recorder.notify("image_upload")
         self._reply(200, b"OK\n")
 
 
@@ -705,6 +834,8 @@ class PetivityBackend:
         self.web_dir = Path(__file__).resolve().parent / "web"
         index = self.web_dir / "index.html"
         self.index_html = index.read_bytes() if index.is_file() else b"<h1>petivity-local</h1>"
+        schedule = self.web_dir / "schedule.html"
+        self.schedule_html = schedule.read_bytes() if schedule.is_file() else b"<h1>Schedule</h1>"
         self.live = LiveVideoManager(
             settings.feeder_rtsp_url,
             enabled=settings.enable_live,
@@ -714,7 +845,34 @@ class PetivityBackend:
             max_width=settings.live_max_width,
             shim_timeout=settings.live_shim_timeout,
         )
+        self.recorder = PetivityRecorder(
+            self.live,
+            settings.data_dir / "recordings",
+            enabled=settings.enable_recording,
+            model_specs=settings.record_model_specs,
+            confidence=settings.record_cat_confidence,
+            detect_fps=settings.record_detect_fps,
+            stop_grace=settings.record_stop_grace,
+            pir_watch=settings.record_pir_watch,
+            dispense_watch=settings.record_dispense_watch,
+            min_clip_seconds=settings.record_min_clip_seconds,
+            max_clip_seconds=settings.record_max_clip_seconds,
+            retention_days=settings.record_retention_days,
+            max_clips=settings.record_max_clips,
+            on_finished=self._on_recording_finished,
+        )
         self._heartbeat: threading.Thread | None = None
+
+    def _on_recording_finished(self, meta: dict[str, Any]) -> None:
+        try:
+            size_mb = float(meta.get("bytes") or 0) / (1024.0 * 1024.0)
+            self.state.add_event(
+                "recording",
+                f"Recording: {float(meta.get('duration') or 0):.1f}s, {size_mb:.1f} MB",
+                dict(meta),
+            )
+        except Exception:  # noqa: BLE001
+            LOG.exception("failed to record recording event")
 
     # ---- state helpers
     def is_feeder_online(self, now: float | None = None) -> bool:
@@ -739,6 +897,8 @@ class PetivityBackend:
         snap["feed_label"] = portion_label(feed_units)
         snap["portion_options"] = portion_options()
         snap["live"] = self.live.status()
+        snap["recorder"] = self.recorder.status()
+        snap["recordings"] = self.recorder.list_recordings(limit=60)
         return snap
 
     def on_state_changed(self) -> None:
@@ -919,6 +1079,7 @@ class PetivityBackend:
             changed = None
             if parsed is not None:
                 changed = self.state.apply_d2c(t, parsed, ts)
+                self._maybe_recording_trigger(t, parsed)
             else:
                 self.state.save()
             if t != 29 or changed in ("dispense", "activity", "shadow", "device_info"):
@@ -936,6 +1097,22 @@ class PetivityBackend:
             LOG.debug("c2d T=%s len=%d%s", t, len(raw), summary)
         else:
             LOG.debug("mqtt topic=%s len=%d", topic, len(raw))
+
+    def _maybe_recording_trigger(self, t: int | None, parsed: Any) -> None:
+        """Start/expand a recorder watch window from feeder events."""
+        if t != 29 or not isinstance(parsed, dict):
+            return
+        m = parsed.get("M")
+        if not isinstance(m, dict):
+            return
+        sub = m.get("SUB")
+        pl = m.get("PL")
+        if not isinstance(pl, dict):
+            return
+        if sub == 4:
+            self.recorder.notify("dispense")
+        elif sub == 3 and pl.get("PIR") is True:
+            self.recorder.notify("pir")
 
     def _answer_upload_request(self, client, b: str, t: int, obj: dict[str, Any]) -> None:
         if not self.cfg.public_base_url:
@@ -1061,6 +1238,7 @@ class PetivityBackend:
 
         self.start_http()
         self.live.start()
+        self.recorder.start()
         signal.signal(signal.SIGINT, self._handle_signal)
         signal.signal(signal.SIGTERM, self._handle_signal)
 
@@ -1104,6 +1282,7 @@ class PetivityBackend:
         except Exception:  # noqa: BLE001
             pass
         self._connected = False
+        self.recorder.close()
         self.live.close()
         if self.httpd is not None:
             self.httpd.shutdown()

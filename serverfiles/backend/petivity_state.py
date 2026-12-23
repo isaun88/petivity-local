@@ -171,6 +171,11 @@ class StateStore:
         if len(events) > 200:
             del events[:-200]
 
+    def add_event(self, kind: str, title: str, data: dict[str, Any] | None = None, ts: float | None = None) -> None:
+        with self._lock:
+            self._add_event_locked(time.time() if ts is None else float(ts), kind, title, data or {})
+            self._save_locked()
+
     def add_upload(self, ot: str, filename: str, size: int, url: str) -> None:
         with self._lock:
             ups = self.data.setdefault("uploads", [])

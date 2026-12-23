@@ -10,7 +10,7 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY petivity_proto.py petivity_state.py petivity_ha.py petivity_live.py petivity_backend.py petivity_cli.py schedule.sample.json ./
+COPY petivity_proto.py petivity_state.py petivity_ha.py petivity_live.py petivity_record.py petivity_backend.py petivity_cli.py schedule.sample.json ./
 COPY web ./web
 
 EXPOSE 8099

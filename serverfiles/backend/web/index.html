@@ -89,6 +89,11 @@
   .livemeta .kv span:first-child { color: var(--muted); }
   .liveurl { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; color: var(--muted);
     background: #0d1117; border: 1px solid var(--border); border-radius: 8px; padding: 7px 9px; word-break: break-all; }
+  .recgrid { display: grid; gap: 10px; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); margin-top: 10px; }
+  .reccard { background: var(--panel2); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+  .reccard video { display: block; width: 100%; max-height: 230px; background: #000; }
+  .reccap { padding: 7px 9px; font-size: 11px; color: var(--muted); line-height: 1.55; }
+  .reccap b { color: var(--text); font-weight: 600; }
 </style>
 </head>
 <body>
@@ -139,6 +144,22 @@
           <div class="liveurl" id="liveUrls">—</div>
         </div>
       </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Recordings</h2>
+    <div class="panel">
+      <div class="row">
+        <span class="pill" id="recPill"><span class="dot"></span><span id="recPillText">idle</span></span>
+        <span class="small" id="recInfo">—</span>
+      </div>
+      <div class="small" style="margin-top:8px">
+        Event clips (H.264 MP4) record automatically while a cat is detected in frame, triggered by PIR motion,
+        a dispense event, or a cat-detect snapshot upload. Recording stops once the cat has been gone for a few
+        seconds; the oldest clips roll off after the retention period (default 7 days / max 100 clips).
+      </div>
+      <div class="recgrid" id="recList"><span class="muted">No recordings yet.</span></div>
     </div>
   </section>
 
@@ -238,6 +259,7 @@
   let liveOn = false;
   let liveImgAttached = false;
   let snapOn = false;
+  let recListKey = "";
   function toast(msg, isErr = false) {
     const el = $("toast");
     el.textContent = msg;
@@ -404,6 +426,7 @@
       feed_portion: state.feed_portion,
       feed_cups: state.feed_cups,
       feed_label: state.feed_label,
+      recorder: state.recorder || {},
     };
     $("rawState").textContent = JSON.stringify(diag, null, 2);
   }
@@ -482,10 +505,45 @@
     renderLive();
   }
 
+  function renderRecordings() {
+    const rc = state.recorder || {};
+    const recs = state.recordings || [];
+    const stTxt = rc.enabled === false ? "disabled" : (rc.state || "idle");
+    const pill = $("recPill");
+    pill.className = "pill " + (stTxt === "recording" ? "online" : (stTxt === "watching" ? "warnpill" : ""));
+    $("recPillText").textContent = stTxt;
+    const bits = [];
+    if (rc.error || rc.last_error) bits.push(rc.last_error);
+    bits.push(`${rc.recordings_count || 0} clip(s) · ${fmtBytes(rc.recordings_bytes || 0)}`);
+    bits.push(`keeping ${rc.retention_days ?? "?"}d / max ${rc.max_clips ?? "?"} clips`);
+    if (stTxt === "watching") bits.push(`cat score ${Number(rc.last_score || 0).toFixed(2)}`);
+    if (stTxt === "recording") bits.push(`${Number(rc.recording_elapsed || 0).toFixed(1)}s · score ${Number(rc.last_score || 0).toFixed(2)}`);
+    if (rc.last_trigger && rc.last_trigger.reason) bits.push(`trigger: ${rc.last_trigger.reason}`);
+    $("recInfo").textContent = bits.join(" · ");
+    $("recInfo").className = rc.last_error ? "small bad" : "small muted";
+    const key = recs.map(r => `${r.filename}:${r.bytes}:${r.end_ts}`).join("|");
+    if (key === recListKey) return;
+    recListKey = key;
+    const el = $("recList");
+    if (!recs.length) {
+      el.innerHTML = '<span class="muted">No recordings yet. Clips will appear here when the cat is detected at the feeder.</span>';
+      return;
+    }
+    el.innerHTML = recs.slice(0, 24).map(r => {
+      const url = r.url || ("/recordings/" + encodeURIComponent(r.filename || ""));
+      const trig = Array.isArray(r.triggers) ? r.triggers.join(", ") : "";
+      const dur = Number(r.duration || 0);
+      const score = r.max_cat_score !== undefined ? ` · cat ${Number(r.max_cat_score).toFixed(2)}` : "";
+      return `<div class="reccard"><video controls preload="metadata" playsinline src="${esc(url)}"></video>
+        <div class="reccap"><b>${esc(fmtTime(r.start_ts))}</b> · ${dur.toFixed(1)}s · ${esc(fmtBytes(r.bytes || 0))}<br>${esc(trig)}${esc(score)}</div></div>`;
+    }).join("");
+  }
+
   function render() {
     if (!state) return;
     renderStatus();
     renderLive();
+    renderRecordings();
     renderLastDispense();
     renderScheduleEditor(false);
     renderEvents();

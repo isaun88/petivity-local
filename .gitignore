@@ -13,6 +13,8 @@ mosquitto/config/*.srl
 data/
 logs/
 uploads/
+recordings/
+models/
 *.jsonl
 state.json
 
