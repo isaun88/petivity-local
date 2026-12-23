@@ -99,6 +99,12 @@
   const hhmm = (t) => t && t.length === 4 ? `${t.slice(0,2)}:${t.slice(2)}` : (t || "00:00");
   const toHHMM = (v) => (v || "00:00").replace(":", "").slice(0, 4).padEnd(4, "0");
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  const readCookie = (name) => {
+    const m = document.cookie.match(new RegExp("(?:^|; )" + name.replace(/[.$?*|{}()\[\]\\\/+^]/g, "\\$&") + "=([^;]*)"));
+    return m ? decodeURIComponent(m[1]) : "";
+  };
+  const csrfToken = () => readCookie("petivity_csrf");
+  const gotoLogin = () => { location.href = "/login?next=" + encodeURIComponent(location.pathname + location.search); };
   function shadowKey(sh) {
     try { return JSON.stringify({ tz: sh.TZN || "", sch: sh.SCH || {} }); } catch { return ""; }
   }
@@ -122,9 +128,10 @@
   }
   async function api(path, body) {
     const res = await fetch(path, {
-      method: "POST", headers: { "Content-Type": "application/json" },
+      method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken() },
       body: JSON.stringify(body || {})
     });
+    if (res.status === 401) { gotoLogin(); throw new Error("Login required"); }
     let data = {};
     try { data = await res.json(); } catch {}
     if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
@@ -193,6 +200,7 @@
   async function refresh() {
     try {
       const res = await fetch("/api/state", { cache: "no-store" });
+      if (res.status === 401) { gotoLogin(); return; }
       if (!res.ok) throw new Error("HTTP " + res.status);
       state = await res.json();
       render();

@@ -14,6 +14,8 @@ The feeder accepts a JWT whose signature segment is empty ("alg":"none").
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import json
 import math
 import re
@@ -296,18 +298,29 @@ def topic_d2c(account_id: str, msg_type: int, device_topic_id: str) -> str:
     return f"messages/{account_id}/{msg_type}/{device_topic_id}/d2c"
 
 
+def upload_link_token(secret: bytes | str, rel: str) -> str:
+    """Short HMAC token binding an upload link to its relative path."""
+    key = secret.encode("utf-8") if isinstance(secret, str) else bytes(secret)
+    return hmac.new(key, rel.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+
+
 def make_upload_link(
     public_base_url: str,
     account_id: str,
     device_mid: str,
     ot: str,
     cron: int | float | None = None,
+    token_secret: bytes | str | None = None,
 ) -> str:
     """Build a local upload URL.
 
     The feeder extracts the object type from the *second-to-last* path segment
     (parent directory of the filename), exactly like the S3 link shape
-    /<ACCOUNT_ID>/d2c/<MID>/<Image|LoadCell>/<filename>. Keep that shape.
+    /36/d2c/<MID>/<Image|LoadCell>/<filename>. Keep that shape.
+
+    With ``token_secret`` the link gets an unguessable HMAC path prefix
+    (/u/<token>/...) so the upload endpoint can stay protected while the feeder
+    still uploads without a browser login.
     """
     if not _OT_RE.match(ot or ""):
         raise ValueError(f"invalid object type {ot!r}")
@@ -315,7 +328,10 @@ def make_upload_link(
     ts = int(time.time() if cron is None else cron)
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(ts))
     filename = f"{stamp}_{ot}"
-    return f"{base}/{account_id}/d2c/{device_mid}/{ot}/{filename}"
+    rel = f"{account_id}/d2c/{device_mid}/{ot}/{filename}"
+    if token_secret:
+        return f"{base}/u/{upload_link_token(token_secret, rel)}/{rel}"
+    return f"{base}/{rel}"
 
 
 def wrap_upload_response(

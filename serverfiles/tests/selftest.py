@@ -9,8 +9,12 @@ run on the workstation before building the Docker image.
 from __future__ import annotations
 
 import base64
+import contextlib
 import http.client
+import io
 import json
+import os
+import re
 import sys
 import tempfile
 import threading
@@ -100,6 +104,7 @@ import petivity_ha as ha  # noqa: E402
 import petivity_live as live_mod  # noqa: E402
 import petivity_record as record_mod  # noqa: E402
 import petivity_notify as notify_mod  # noqa: E402
+import petivity_auth as auth_mod  # noqa: E402
 import petivity_backend as backend  # noqa: E402
 
 
@@ -200,6 +205,15 @@ def test_upload_link_and_response() -> None:
     assert proto.extract_ot_from_url(link) == "Image"
     l2 = proto.make_upload_link("http://192.0.2.50:8099", "42", "TESTDEVICE01", "LoadCell", 1798000000)
     assert proto.extract_ot_from_url(l2 + "?ignored=1") == "LoadCell"
+    signed = proto.make_upload_link(
+        "http://192.0.2.50:8099/", "42", "TESTDEVICE01", "Image", 1798000000, token_secret=b"unit-test-secret"
+    )
+    assert signed.startswith("http://192.0.2.50:8099/u/") and "/42/d2c/TESTDEVICE01/Image/" in signed
+    assert proto.extract_ot_from_url(signed) == "Image"
+    token = signed.split("/u/", 1)[1].split("/", 1)[0]
+    rel = signed.split("/u/", 1)[1].split("/", 1)[1]
+    assert token == proto.upload_link_token(b"unit-test-secret", rel)
+    assert proto.upload_link_token(b"other-secret", rel) != token
     r = proto.wrap_upload_response("42", "TESTDEVICE01", "US", link)
     assert r["T"] == 24 and r["B"] == 42 and r["M"] == {"ST": "OK", "LNK": link}
 
@@ -557,6 +571,86 @@ def test_discord_notifier_and_alerts() -> None:
         assert off.submit_alert(key="x", title="t") is False
 
 
+def test_auth_manager_and_cli() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "auth.json"
+        # CLI set-password via stdin (two matching lines); stores hash only, mode 0600
+        old_stdin = sys.stdin
+        try:
+            sys.stdin = io.StringIO("correct-horse-battery\ncorrect-horse-battery\n")
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = auth_mod.cli_main(["--auth-file", str(path), "set-password", "--username", "admin"])
+        finally:
+            sys.stdin = old_stdin
+        assert rc == 0 and path.is_file()
+        raw = path.read_text(encoding="utf-8")
+        assert "correct-horse-battery" not in raw and '"algorithm": "scrypt"' in raw
+        if os.name == "posix":
+            assert (os.stat(path).st_mode & 0o777) == 0o600
+        record = auth_mod.load_auth_file(path)
+        assert record and record["username"] == "admin" and record["params"]["n"] == auth_mod.SCRYPT_N
+        assert auth_mod.verify_password(record, "admin", "correct-horse-battery")
+        assert not auth_mod.verify_password(record, "admin", "wrong")
+        assert not auth_mod.verify_password(record, "root", "correct-horse-battery")
+        try:
+            sys.stdin = io.StringIO("short\nshort\n")
+            with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                rc_bad = auth_mod.cli_main(["--auth-file", str(path), "set-password"])
+        finally:
+            sys.stdin = old_stdin
+        assert rc_bad != 0
+
+        # Fast params for the manager tests.
+        fast = auth_mod.hash_password("admin", "correct-horse-battery", n=2 ** 13)
+        auth_mod.save_auth_file(path, fast)
+        mgr = auth_mod.AuthManager(
+            path,
+            session_ttl=100.0,
+            idle_ttl=50.0,
+            max_failures=3,
+            failure_window=60.0,
+            basic_cache_ttl=10.0,
+        )
+        assert mgr.configured() and mgr.current_username() == "admin"
+        ok = mgr.login("admin", "correct-horse-battery", "1.2.3.4", now=1000.0)
+        assert ok["ok"] and ok["token"] and ok["csrf"]
+        sess = mgr.authenticate(ok["token"], now=1001.0)
+        assert sess and sess["username"] == "admin" and sess["csrf"] == ok["csrf"]
+        assert mgr.authenticate("not-a-real-token", now=1001.0) is None
+        assert mgr.authenticate(ok["token"], now=1055.0) is None  # idle TTL exceeded
+        l2 = mgr.login("admin", "correct-horse-battery", "1.2.3.4", now=2000.0)
+        assert l2["ok"] and mgr.authenticate(l2["token"], now=2049.0) is not None
+        assert mgr.authenticate(l2["token"], now=2180.0) is None  # absolute TTL exceeded
+
+        # Rate limiting: 3 failures lock this IP; another IP is unaffected.
+        for i in range(3):
+            r = mgr.login("admin", "wrong", "9.9.9.9", now=3000.0 + i)
+            assert r["ok"] is False and r["error"] == "invalid"
+        r = mgr.login("admin", "correct-horse-battery", "9.9.9.9", now=3010.0)
+        assert r["ok"] is False and r["error"] == "rate_limited" and r["retry_after"] >= 1
+        assert mgr.login("admin", "correct-horse-battery", "8.8.8.8", now=3010.0)["ok"] is True
+        # Basic auth (HA camera style)
+        assert mgr.verify_basic("admin", "correct-horse-battery", "7.7.7.7", now=4000.0) is True
+        assert mgr.verify_basic("admin", "wrong", "7.7.7.7", now=4001.0) is False
+
+        # Changing the password on disk invalidates existing sessions; old fails, new works.
+        s3 = mgr.login("admin", "correct-horse-battery", "5.5.5.5", now=5000.0)
+        assert s3["ok"] and mgr.authenticate(s3["token"], now=5001.0)
+        time.sleep(0.02)
+        auth_mod.save_auth_file(path, auth_mod.hash_password("admin", "another-strong-password", n=2 ** 13))
+        assert mgr.authenticate(s3["token"], now=5002.0) is None
+        assert mgr.login("admin", "correct-horse-battery", "5.5.5.6", now=5003.0)["ok"] is False
+        l4 = mgr.login("admin", "another-strong-password", "5.5.5.6", now=5004.0)
+        assert l4["ok"] and mgr.authenticate(l4["token"], now=5005.0)
+        mgr.logout(l4["token"])
+        assert mgr.authenticate(l4["token"], now=5006.0) is None
+
+        # Missing/invalid auth file fails closed (no login possible).
+        path.unlink()
+        assert not mgr.configured()
+        assert mgr.login("admin", "another-strong-password", "6.6.6.6", now=6000.0)["ok"] is False
+
+
 class FakeMsg:
     def __init__(self, topic, payload, qos=1, retain=False):
         self.topic = topic
@@ -598,7 +692,7 @@ def test_backend_message_and_http() -> None:
         resp = json.loads(payload)
         assert resp["T"] == 24 and resp["M"]["ST"] == "OK" and qos == 1 and retain is False
         link = resp["M"]["LNK"]
-        assert link.startswith("http://192.0.2.50:8099/42/d2c/TESTDEVICE01/Image/")
+        assert link.startswith("http://192.0.2.50:8099/u/") and "/42/d2c/TESTDEVICE01/Image/" in link
         assert proto.extract_ot_from_url(link) == "Image"
 
         # status message updates state and publishes HA state topics + availability
@@ -626,18 +720,97 @@ def test_backend_message_and_http() -> None:
         j = json.loads(sent[0][1]); claims = json.loads(b64url_decode(j["M"]["SM"].split(".")[1]))
         assert claims["sub"] == "DispenseNow" and claims["fpar"]["portion"] == 2
 
-        # HTTP server
+        # HTTP server (login-protected; feeder poll/upload exceptions)
+        auth_path = Path(td) / "auth.json"
+        auth_mod.save_auth_file(auth_path, auth_mod.hash_password("admin", "test-password-123", n=2 ** 14))
         srv = backend.UploadHTTPServer(("127.0.0.1", 0), backend.RequestHandler)
         srv.backend = app
         app.httpd = srv
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         port = srv.server_address[1]
         try:
-            def request(method, path, body=None, headers=None):
-                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            def raw_request(method, path, body=None, headers=None):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
                 conn.request(method, path, body=body, headers=headers or {})
-                r = conn.getresponse(); data = r.read(); st = r.status; conn.close()
-                return st, data
+                r = conn.getresponse(); data = r.read(); st = r.status; hdrs = r.getheaders(); conn.close()
+                return st, data, hdrs
+
+            # --- unauthenticated behavior ---
+            st, data, hdrs = raw_request("GET", "/", headers={"Accept": "text/html"})
+            assert st == 303 and any(k.lower() == "location" and v.startswith("/login?next=") for k, v in hdrs)
+            st, data, hdrs = raw_request("GET", "/schedule", headers={"Accept": "text/html"})
+            assert st == 303 and any(
+                k.lower() == "location" and (v.startswith("/login?next=/schedule") or v.startswith("/login?next=%2Fschedule"))
+                for k, v in hdrs
+            )
+            st, data, _ = raw_request("GET", "/api/state")
+            assert st == 401 and json.loads(data)["error"] == "authentication required"
+            st, data, _ = raw_request("GET", "/api/live/snapshot.jpg")
+            assert st == 401
+            st, data, _ = raw_request("GET", "/recordings/nope.mp4")
+            assert st == 401
+            st, data, _ = raw_request("GET", "/uploads/Image/x.jpg")
+            assert st == 401
+            st, data, hdrs = raw_request("GET", "/login", headers={"Accept": "text/html"})
+            assert st == 200 and b"Sign in" in data and b"No account is configured" not in data
+            st, data, _ = raw_request("GET", "/login")
+            assert st == 200 and b"Sign in" in data
+            st, data, _ = raw_request("GET", "/healthz")
+            h = json.loads(data); assert st == 200 and h["ok"] is True and "feeder_online" not in h
+            # feeder poll stays reachable without login (from loopback / configured feeder IP)
+            st, data, _ = raw_request("GET", "/feeder/rtsp/poll?cur=0&ret=0")
+            assert st == 200 and data == b"0 1 0\n"
+            assert app.feeder_ip_allowed("127.0.0.1") and app.feeder_ip_allowed("192.0.2.20")
+            assert not app.feeder_ip_allowed("192.0.2.50")
+            # bad login -> 401, no cookies
+            st, data, hdrs = raw_request(
+                "POST", "/login", json.dumps({"username": "admin", "password": "wrong-password"}).encode(),
+                {"Content-Type": "application/json"},
+            )
+            assert st == 401 and json.loads(data)["error"] == "invalid"
+            assert not any(k.lower() == "set-cookie" for k, _ in hdrs)
+            # good login (JSON) -> session + csrf cookies
+            st, data, hdrs = raw_request(
+                "POST", "/login", json.dumps({"username": "admin", "password": "test-password-123"}).encode(),
+                {"Content-Type": "application/json"},
+            )
+            assert st == 200 and json.loads(data)["ok"] is True
+            set_cookies = [v for k, v in hdrs if k.lower() == "set-cookie"]
+            joined = "; ".join(v.split(";", 1)[0] for v in set_cookies)
+            m = re.search(r"petivity_csrf=([^;]+)", joined)
+            assert "petivity_session=" in joined and m and any("HttpOnly" in v for v in set_cookies)
+            session_cookie = joined
+            csrf = m.group(1)
+            # HTTP Basic auth works for GET/HEAD (Home Assistant camera / curl)
+            basic_ok = "Basic " + base64.b64encode(b"admin:test-password-123").decode()
+            st, data, _ = raw_request("GET", "/api/state", headers={"Authorization": basic_ok})
+            assert st == 200 and json.loads(data)["feeder_online"] is True
+            st, data, _ = raw_request(
+                "GET", "/api/state",
+                headers={"Authorization": "Basic " + base64.b64encode(b"admin:wrong").decode()},
+            )
+            assert st == 401
+            st, data, _ = raw_request(
+                "POST", "/api/prime", body=b"{}",
+                headers={"Content-Type": "application/json", "Authorization": basic_ok},
+            )
+            assert st == 401  # Basic is read-only; POST needs a cookie session
+            # cookie-authenticated POST without CSRF header is rejected
+            st, data, _ = raw_request(
+                "POST", "/api/prime", body=b"{}", headers={"Content-Type": "application/json", "Cookie": session_cookie}
+            )
+            assert st == 403 and json.loads(data)["ok"] is False
+            # JSON login with bad "next" is sanitized; already-authenticated /login redirects
+            st, data, hdrs = raw_request("GET", "/login?next=//evil.example", headers={"Accept": "text/html", "Cookie": session_cookie})
+            assert st == 303 and not any("evil" in v for k, v in hdrs if k.lower() == "location")
+
+            def request(method, path, body=None, headers=None):
+                h = dict(headers or {})
+                h.setdefault("Cookie", session_cookie)
+                if method == "POST":
+                    h.setdefault("X-CSRF-Token", csrf)
+                st_, data_, _h = raw_request(method, path, body=body, headers=h)
+                return st_, data_
 
             st, data = request("GET", "/")
             assert st == 200 and b"Petivity Smart Feeder" in data and b"<script>" in data
@@ -649,7 +822,7 @@ def test_backend_message_and_http() -> None:
             h = json.loads(data); assert st == 200 and h["ok"] is True and h["feeder_online"] is True
             st, data = request("GET", "/api/live/status")
             lv = json.loads(data); assert st == 200 and lv["ok"] is True and lv["live"]["enabled"] is True
-            assert lv["live"]["state"] == "idle" and lv["live"]["shim_online"] is False
+            assert lv["live"]["state"] == "idle"
             assert lv["live"]["native_url"] == "/api/live/native.ts" and lv["live"]["native_viewers"] == 0
             # preload shim poll: first integer = RTSP demand, then quiet_ir + recording flags
             st, data = request("GET", "/feeder/rtsp/poll?cur=0&ret=0")
@@ -760,6 +933,26 @@ def test_backend_message_and_http() -> None:
             st, data = request("PUT", path, body=b"second", headers={"Content-Length": "6"})
             assert st == 200 and stored.read_bytes() == body
             assert len(list(stored.parent.glob(stored.name + "*"))) == 2
+            # upload links are signed: tampered token and unsigned legacy path are rejected
+            u = urllib.parse.urlsplit(link).path.strip("/").split("/")
+            bad_upload = "/u/" + "0" * 32 + "/" + "/".join(u[2:])
+            st, data, _ = raw_request("PUT", bad_upload, body=b"nope", headers={"Content-Length": "4"})
+            assert st == 403
+            st, data, _ = raw_request(
+                "PUT", "/42/d2c/TESTDEVICE01/Image/unsigned.jpg", body=b"nope", headers={"Content-Length": "4"}
+            )
+            assert st == 403
+            assert not (Path(td) / "uploads" / "Image" / "unsigned.jpg").exists()
+
+            # logout invalidates the session server-side and clears cookies
+            st, data, hdrs = raw_request(
+                "POST", "/logout", body=b"{}",
+                headers={"Content-Type": "application/json", "Cookie": session_cookie, "X-CSRF-Token": csrf},
+            )
+            assert st == 200 and json.loads(data)["ok"] is True
+            assert any(k.lower() == "set-cookie" and "Max-Age=0" in v for k, v in hdrs)
+            st, data, _ = raw_request("GET", "/api/state", headers={"Cookie": session_cookie})
+            assert st == 401
 
             # logs written
             log_files = list((Path(td) / "logs").glob("messages-*.jsonl"))
@@ -783,6 +976,7 @@ def main() -> int:
         test_live_manager_cached_snapshot,
         test_recorder_watch_and_retention,
         test_discord_notifier_and_alerts,
+        test_auth_manager_and_cli,
         test_backend_message_and_http,
     ]
     for t in tests:

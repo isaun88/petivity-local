@@ -17,11 +17,17 @@ What it does
 """
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
+import html
+import ipaddress
 import json
 import logging
 import mimetypes
 import os
 import re
+import secrets
 import signal
 import sys
 import threading
@@ -30,6 +36,7 @@ import urllib.parse
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -57,6 +64,7 @@ from petivity_proto import (
     portion_options,
     portion_units_to_cups,
     topic_c2d,
+    upload_link_token,
     validate_portion_units,
     wrap_dispense_now,
     wrap_ping,
@@ -68,6 +76,7 @@ from petivity_state import StateStore, decode_jwt_payload
 from petivity_live import LiveVideoManager
 from petivity_record import PetivityRecorder
 from petivity_notify import AlertEngine, DiscordNotifier
+from petivity_auth import AuthManager
 
 LOG = logging.getLogger("petivity-local")
 TOPIC_RE = re.compile(r"^messages/([^/]+)/(\d+)/([^/]+)/(c2d|d2c)$")
@@ -124,6 +133,11 @@ class Settings:
     discord_battery_low_pct: int = 20
     discord_alert_cooldown: float = 300.0
     discord_max_upload_mb: float = 9.0
+    auth_enabled: bool = True
+    auth_idle_hours: float = 24.0
+    auth_session_hours: float = 168.0
+    feeder_allowed_ips: str = ""
+    upload_token_secret: str = ""
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -183,6 +197,11 @@ class Settings:
             discord_battery_low_pct=int(os.environ.get("DISCORD_BATTERY_LOW_PCT", "20")),
             discord_alert_cooldown=float(os.environ.get("DISCORD_ALERT_COOLDOWN", "300")),
             discord_max_upload_mb=float(os.environ.get("DISCORD_MAX_UPLOAD_MB", "9")),
+            auth_enabled=env_bool("AUTH_ENABLED", True),
+            auth_idle_hours=float(os.environ.get("AUTH_IDLE_HOURS", "24")),
+            auth_session_hours=float(os.environ.get("AUTH_SESSION_HOURS", "168")),
+            feeder_allowed_ips=os.environ.get("FEEDER_ALLOWED_IPS", "").strip(),
+            upload_token_secret=os.environ.get("UPLOAD_TOKEN_SECRET", "").strip(),
         )
 
 
@@ -285,31 +304,284 @@ class RequestHandler(BaseHTTPRequestHandler):
             data += chunk
         return data if len(data) == length else None
 
+    def end_headers(self) -> None:  # noqa: N802
+        if not getattr(self, "_base_headers_sent", False):
+            self._base_headers_sent = True
+            try:
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Referrer-Policy", "no-referrer")
+            except Exception:  # noqa: BLE001
+                pass
+        super().end_headers()
+
+    # -- auth / request helpers
+    def _client_ip(self) -> str:
+        ip = str((self.client_address or ("",))[0] or "")
+        if ip.startswith("::ffff:"):
+            ip = ip[7:]
+        return ip
+
+    def _is_https(self) -> bool:
+        try:
+            if getattr(self.connection, "cipher", None) is not None:
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        return (self.headers.get("X-Forwarded-Proto") or "").strip().lower() == "https"
+
+    def _cookie(self, name: str) -> str | None:
+        raw = self.headers.get("Cookie")
+        if not raw:
+            return None
+        try:
+            jar = SimpleCookie()
+            jar.load(raw)
+            morsel = jar.get(name)
+            return morsel.value if morsel is not None else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _basic_credentials(self) -> tuple[str, str] | None:
+        header = self.headers.get("Authorization") or ""
+        if not header.lower().startswith("basic "):
+            return None
+        try:
+            raw = base64.b64decode(header.split(None, 1)[1].strip(), validate=True).decode("utf-8")
+        except Exception:  # noqa: BLE001
+            return None
+        if ":" not in raw:
+            return None
+        user, password = raw.split(":", 1)
+        return user, password
+
+    def _auth_state(self, allow_basic: bool = True) -> tuple[str | None, dict[str, Any] | None]:
+        """Return ('session', info), ('basic', info), ('open', info) or (None, None)."""
+        if not self.app.cfg.auth_enabled:
+            return "open", {"username": "*", "csrf": ""}
+        auth = self.app.auth
+        token = self._cookie("petivity_session")
+        if token:
+            sess = auth.authenticate(token)
+            if sess:
+                return "session", sess
+        if allow_basic and self.command in ("GET", "HEAD"):
+            creds = self._basic_credentials()
+            if creds and auth.verify_basic(creds[0], creds[1], self._client_ip()):
+                return "basic", {"username": creds[0], "csrf": ""}
+        return None, None
+
+    def _cookie_attr(self) -> str:
+        attrs = "Path=/; SameSite=Lax"
+        if self._is_https():
+            attrs += "; Secure"
+        return attrs
+
+    def _send_session_headers(self, token: str, csrf: str, max_age: int) -> None:
+        self.send_header(
+            "Set-Cookie",
+            f"petivity_session={token}; {self._cookie_attr()}; HttpOnly; Max-Age={int(max_age)}",
+        )
+        self.send_header(
+            "Set-Cookie",
+            f"petivity_csrf={csrf}; {self._cookie_attr()}; Max-Age={int(max_age)}",
+        )
+
+    def _redirect(self, location: str, status: int = 303) -> None:
+        self._reply(status, b"", "text/plain; charset=utf-8", {"Location": location})
+
+    def _unauthorized(self, path: str) -> None:
+        accept = self.headers.get("Accept") or ""
+        wants_html = (
+            self.command == "GET"
+            and "text/html" in accept
+            and not path.startswith(("/api/", "/recordings/", "/uploads/"))
+        )
+        if wants_html:
+            nxt = urllib.parse.quote(self.path if self.path.startswith("/") else "/", safe="/?=&%")
+            self._redirect(f"/login?next={nxt}")
+            return
+        if path.startswith("/api/"):
+            self._reply_json(401, {"ok": False, "error": "authentication required"})
+        else:
+            self._reply(401, b"authentication required\n", "text/plain; charset=utf-8")
+
+    @staticmethod
+    def _safe_next(value: str | None) -> str:
+        nxt = (value or "/").strip()
+        if not nxt.startswith("/") or nxt.startswith("//") or "\\" in nxt or any(ord(c) < 32 for c in nxt):
+            return "/"
+        if nxt.startswith(("/login", "/logout")):
+            return "/"
+        return nxt[:512]
+
+    # -- login page
+    def _login_html(
+        self,
+        next_path: str = "/",
+        error: str = "",
+        status: int = 200,
+        username: str = "",
+        notice: str = "",
+    ) -> None:
+        configured = self.app.auth.configured() if self.app.cfg.auth_enabled else True
+        if not self.app.cfg.auth_enabled:
+            notice = "Authentication is disabled (AUTH_ENABLED=false)."
+        elif not configured:
+            notice = (
+                "No account is configured yet. On the server run: "
+                "docker compose exec petivity-local python petivity_auth.py set-password"
+            )
+        error_html = f'<div class="msg error" role="alert">{html.escape(error)}</div>' if error else ""
+        notice_html = f'<div class="msg notice">{html.escape(notice)}</div>' if notice else ""
+        disabled = "" if configured else " disabled"
+        page = (
+            self.app.login_html.replace("{{ERROR_HTML}}", error_html)
+            .replace("{{NOTICE_HTML}}", notice_html)
+            .replace("{{USERNAME}}", html.escape(username))
+            .replace("{{NEXT}}", html.escape(next_path))
+            .replace("{{DISABLED}}", disabled)
+        )
+        csp = (
+            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
+            "frame-ancestors 'none'; base-uri 'none'"
+        )
+        self._reply(status, page.encode("utf-8"), "text/html; charset=utf-8", {"Content-Security-Policy": csp})
+
+    def _handle_login_get(self, parsed: urllib.parse.SplitResult) -> None:
+        qs = urllib.parse.parse_qs(parsed.query)
+        nxt = self._safe_next((qs.get("next") or ["/"])[0])
+        if self.app.cfg.auth_enabled:
+            token = self._cookie("petivity_session")
+            if token and self.app.auth.authenticate(token):
+                self._redirect(nxt)
+                return
+        self._login_html(next_path=nxt)
+
+    def _handle_login_post(self) -> None:
+        if not self.app.cfg.auth_enabled:
+            self._redirect("/")
+            return
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        wants_json = ctype == "application/json"
+        raw = self._read_body(limit=8192)
+        if raw is None:
+            if wants_json:
+                self._reply_json(413, {"ok": False, "error": "request too large"})
+            else:
+                self._login_html(error="Request too large.", status=413)
+            return
+        username = password = ""
+        nxt = "/"
+        if wants_json:
+            try:
+                data = json.loads(raw.decode("utf-8")) if raw else {}
+            except Exception:  # noqa: BLE001
+                data = None
+            if not isinstance(data, dict):
+                self._reply_json(400, {"ok": False, "error": "invalid JSON body"})
+                return
+            username = str(data.get("username") or "")
+            password = str(data.get("password") or "")
+            nxt = self._safe_next(str(data.get("next") or "/"))
+        else:
+            try:
+                qs = urllib.parse.parse_qs(raw.decode("utf-8", "replace"), keep_blank_values=True)
+            except Exception:  # noqa: BLE001
+                qs = {}
+            username = (qs.get("username") or [""])[0]
+            password = (qs.get("password") or [""])[0]
+            nxt = self._safe_next((qs.get("next") or ["/"])[0])
+        if len(username) > 256 or len(password) > 1024:
+            username, password = "", ""
+        res = self.app.auth.login(username, password, self._client_ip())
+        if res.get("ok"):
+            token = str(res["token"])
+            csrf = str(res["csrf"])
+            max_age = int(res.get("max_age") or 604800)
+            LOG.info("auth: login ok for user %r from %s", res.get("username"), self._client_ip())
+            if wants_json:
+                body = json.dumps({"ok": True, "username": res.get("username"), "csrf": csrf}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self._send_session_headers(token, csrf, max_age)
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except OSError:
+                    pass
+            else:
+                self.send_response(303)
+                self.send_header("Location", nxt)
+                self.send_header("Content-Length", "0")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self._send_session_headers(token, csrf, max_age)
+                self.end_headers()
+            return
+        err = str(res.get("error") or "invalid")
+        LOG.warning("auth: login failed from %s (%s)", self._client_ip(), err)
+        if wants_json:
+            code = 429 if err == "rate_limited" else 401
+            out: dict[str, Any] = {"ok": False, "error": err}
+            if "retry_after" in res:
+                out["retry_after"] = int(res["retry_after"])
+            self._reply_json(code, out)
+            return
+        if err == "rate_limited":
+            wait_s = int(res.get("retry_after") or 60)
+            self._login_html(
+                next_path=nxt,
+                error=f"Too many failed attempts. Try again in {max(1, (wait_s + 59) // 60)} minute(s).",
+                status=429,
+                username=username,
+            )
+        else:
+            self._login_html(next_path=nxt, error="Invalid username or password.", status=401, username=username)
+
+    def _handle_healthz(self) -> None:
+        out: dict[str, Any] = {"ok": True, "service": "petivity-local", "time": int(time.time())}
+        method, _info = self._auth_state(allow_basic=True)
+        if method:
+            out.update(
+                {
+                    "uploads": self.app.stats.get("uploads", 0),
+                    "messages": self.app.stats.get("messages", 0),
+                    "feeder_online": self.app.is_feeder_online(),
+                }
+            )
+        self._reply_json(200, out)
+
     # -- GET
     def do_GET(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
-        if path in ("/", "/index.html"):
-            self._reply(200, self.app.index_html, "text/html; charset=utf-8")
-            return
-        if path == "/schedule":
-            self._reply(200, self.app.schedule_html, "text/html; charset=utf-8")
+        if path == "/login":
+            self._handle_login_get(parsed)
             return
         if path == "/favicon.ico":
             self._reply(204, b"", "image/x-icon")
             return
         if path == "/healthz":
-            self._reply_json(
-                200,
-                {
-                    "ok": True,
-                    "service": "petivity-local",
-                    "uploads": self.app.stats.get("uploads", 0),
-                    "messages": self.app.stats.get("messages", 0),
-                    "feeder_online": self.app.is_feeder_online(),
-                    "time": int(time.time()),
-                },
-            )
+            self._handle_healthz()
+            return
+        if path == "/feeder/rtsp/poll":
+            if not self.app.cfg.auth_enabled or self.app.feeder_ip_allowed(self._client_ip()):
+                self._handle_rtsp_poll(parsed)
+            else:
+                self._reply_json(403, {"ok": False, "error": "forbidden"})
+            return
+        method, _info = self._auth_state(allow_basic=True)
+        if not method:
+            self._unauthorized(path)
+            return
+        if path in ("/", "/index.html"):
+            self._reply(200, self.app.index_html, "text/html; charset=utf-8")
+            return
+        if path == "/schedule":
+            self._reply(200, self.app.schedule_html, "text/html; charset=utf-8")
             return
         if path == "/api/state":
             self._reply_json(200, self.app.public_state())
@@ -323,9 +595,6 @@ class RequestHandler(BaseHTTPRequestHandler):
                     "live": self.app.live.status(),
                 },
             )
-            return
-        if path == "/feeder/rtsp/poll":
-            self._handle_rtsp_poll(parsed)
             return
         if path == "/api/live/stream.mjpg":
             self._serve_live_mjpeg()
@@ -355,7 +624,12 @@ class RequestHandler(BaseHTTPRequestHandler):
         self._reply(404, b"not found\n")
 
     def do_HEAD(self) -> None:  # noqa: N802
-        path = urllib.parse.urlsplit(self.path).path
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+        method, _info = self._auth_state(allow_basic=True)
+        if not method:
+            self._unauthorized(path)
+            return
         if path.startswith("/recordings/"):
             self._serve_recording(path[len("/recordings/"):], head_only=True)
             return
@@ -682,9 +956,46 @@ class RequestHandler(BaseHTTPRequestHandler):
     # -- POST (web API)
     def do_POST(self) -> None:  # noqa: N802
         path = urllib.parse.urlsplit(self.path).path
+        if path == "/login":
+            self._handle_login_post()
+            return
+        if path == "/logout":
+            method, info = self._auth_state(allow_basic=True)
+            if not method:
+                self._reply_json(401, {"ok": False, "error": "authentication required"})
+                return
+            if method == "session":
+                csrf = self.headers.get("X-CSRF-Token") or ""
+                if not hmac.compare_digest(csrf, str((info or {}).get("csrf") or "")):
+                    self._reply_json(403, {"ok": False, "error": "invalid CSRF token"})
+                    return
+                self.app.auth.logout(self._cookie("petivity_session") or "")
+            self.send_response(200)
+            body = b'{"ok":true}'
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.send_header("Set-Cookie", f"petivity_session=; {self._cookie_attr()}; HttpOnly; Max-Age=0")
+            self.send_header("Set-Cookie", f"petivity_csrf=; {self._cookie_attr()}; Max-Age=0")
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except OSError:
+                pass
+            return
+        method, info = self._auth_state(allow_basic=True)
+        if not method:
+            self._reply_json(401, {"ok": False, "error": "authentication required"})
+            return
         if not path.startswith("/api/"):
             self._reply(404, b"not found\n")
             return
+        if method == "session":
+            csrf = self.headers.get("X-CSRF-Token") or ""
+            if not hmac.compare_digest(csrf, str((info or {}).get("csrf") or "")):
+                self._reply_json(403, {"ok": False, "error": "invalid CSRF token"})
+                return
         body_raw = self._read_body()
         if body_raw is None:
             self._reply(400, b"bad request body\n")
@@ -783,8 +1094,22 @@ class RequestHandler(BaseHTTPRequestHandler):
         app = self.app
         cfg = app.cfg
         parsed = urllib.parse.urlsplit(self.path)
-        parts = [urllib.parse.unquote(p) for p in parsed.path.split("/") if p]
-        if len(parts) < 2:
+        raw_parts = [urllib.parse.unquote(p) for p in parsed.path.split("/") if p]
+        if len(raw_parts) == 7 and raw_parts[0] == "u":
+            # Signed link: /u/<hmac>/<b>/d2c/<mid>/<ot>/<filename>
+            token = raw_parts[1]
+            rel_parts = raw_parts[2:]
+            if not app.verify_upload_token(token, "/".join(rel_parts)):
+                self._reply(403, b"forbidden upload link\n")
+                return
+            parts = rel_parts
+        elif len(raw_parts) == 5 and raw_parts[1] == "d2c":
+            # Legacy unsigned link (only accepted when auth is disabled).
+            if cfg.auth_enabled:
+                self._reply(403, b"signed upload link required\n")
+                return
+            parts = raw_parts
+        else:
             self._reply(400, b"bad upload path\n")
             return
         ot = safe_component(parts[-2])
@@ -889,6 +1214,19 @@ class PetivityBackend:
         self.index_html = index.read_bytes() if index.is_file() else b"<h1>petivity-local</h1>"
         schedule = self.web_dir / "schedule.html"
         self.schedule_html = schedule.read_bytes() if schedule.is_file() else b"<h1>Schedule</h1>"
+        login = self.web_dir / "login.html"
+        self.login_html = (
+            login.read_text(encoding="utf-8")
+            if login.is_file()
+            else "<h1>Petivity Smart Feeder</h1>{{ERROR_HTML}}{{NOTICE_HTML}}"
+        )
+        self.auth = AuthManager(
+            Path(settings.data_dir) / "auth.json",
+            session_ttl=settings.auth_session_hours * 3600.0,
+            idle_ttl=settings.auth_idle_hours * 3600.0,
+        )
+        self.feeder_ips = self._compute_feeder_ips(settings)
+        self.upload_secret = self._load_upload_secret()
         self.live = LiveVideoManager(
             settings.feeder_rtsp_url,
             enabled=settings.enable_live,
@@ -945,6 +1283,64 @@ class PetivityBackend:
                 self.notifier.submit_recording(meta, self.recorder.recordings_dir)
         except Exception:  # noqa: BLE001
             LOG.exception("failed to queue recording for Discord")
+
+    # ---- auth / upload-link helpers
+    @staticmethod
+    def _compute_feeder_ips(settings: Settings) -> set[str]:
+        ips: set[str] = {"127.0.0.1", "::1"}
+        candidates = [p.strip() for p in (settings.feeder_allowed_ips or "").split(",") if p.strip()]
+        if not candidates and settings.feeder_rtsp_url:
+            try:
+                host = urllib.parse.urlsplit(settings.feeder_rtsp_url).hostname or ""
+                if host:
+                    candidates.append(host)
+            except Exception:  # noqa: BLE001
+                pass
+        for item in candidates:
+            try:
+                ips.add(str(ipaddress.ip_address(item)))
+            except ValueError:
+                continue
+        return ips
+
+    def feeder_ip_allowed(self, ip: str) -> bool:
+        try:
+            norm = str(ipaddress.ip_address(str(ip or "")))
+        except ValueError:
+            return False
+        return norm in self.feeder_ips
+
+    def _load_upload_secret(self) -> bytes:
+        env = (self.cfg.upload_token_secret or "").strip()
+        if env:
+            return env.encode("utf-8")
+        path = self.cfg.data_dir / "upload_secret"
+        try:
+            data = path.read_bytes().strip()
+            if len(data) >= 16:
+                return data
+        except OSError:
+            pass
+        data = secrets.token_hex(32).encode("ascii")
+        try:
+            self.cfg.data_dir.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + f".{secrets.token_hex(4)}.tmp")
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data + b"\n")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+        except OSError:
+            LOG.warning("could not persist upload token secret at %s", path, exc_info=True)
+        return data
+
+    def verify_upload_token(self, token: str, rel: str) -> bool:
+        expected = upload_link_token(self.upload_secret, rel)
+        return hmac.compare_digest(str(token or ""), expected)
 
     # ---- state helpers
     def is_feeder_online(self, now: float | None = None) -> bool:
@@ -1231,7 +1627,14 @@ class PetivityBackend:
             LOG.warning("T=24 request without M.OT; ignoring")
             return
         try:
-            link = make_upload_link(self.cfg.public_base_url, b or self.cfg.account_id, self.cfg.device_mid, ot, cron)
+            link = make_upload_link(
+                self.cfg.public_base_url,
+                b or self.cfg.account_id,
+                self.cfg.device_mid,
+                ot,
+                cron,
+                token_secret=self.upload_secret,
+            )
         except Exception as exc:  # noqa: BLE001
             LOG.error("cannot build upload link for OT=%r: %s", ot, exc)
             return
@@ -1349,6 +1752,15 @@ class PetivityBackend:
             return 2
 
         self.start_http()
+        if self.cfg.auth_enabled and not self.auth.configured():
+            LOG.warning(
+                "auth: login is REQUIRED but no account is configured yet; run "
+                "'docker compose exec petivity-local python petivity_auth.py set-password'"
+            )
+        elif self.cfg.auth_enabled:
+            LOG.info("auth: login required (account %r configured)", self.auth.current_username())
+        else:
+            LOG.warning("auth: DISABLED (AUTH_ENABLED=false) — the web UI/API is open on the LAN")
         self.live.start()
         self.recorder.start()
         self.notifier.start()

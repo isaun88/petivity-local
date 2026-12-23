@@ -28,6 +28,10 @@ and get on-demand native 24 fps live video plus a local web dashboard.
   - local web dashboard + JSON API (controls, schedule editor, events, uploads,
     live camera, recordings, notifications, diagnostics) and an embeddable
     `/schedule` editor for Home Assistant dashboard cards;
+  - **web login** for port 8099 (salted scrypt password hash stored server-side,
+    HttpOnly session cookies, CSRF protection, login rate limiting, signed
+    feeder upload links, IP-restricted feeder poll, read-only HTTP Basic auth
+    for the HA camera);
   - optional Discord webhook notifications: jam, tipped over, food low/empty,
     AC power loss/restore, low battery, plus finished cat recordings uploaded
     as MP4 (large clips are transcoded to a compact 480p preview).
@@ -108,11 +112,13 @@ serverfiles/                 server stack (copy/deploy as needed)
     petivity_live.py         on-demand MJPEG + native TS view accounting
     petivity_record.py       YOLOX cat detector + MP4 event recorder + retention
     petivity_notify.py       Discord webhook notifier + feeder alert rules
+    petivity_auth.py         scrypt hashing, sessions, rate limit, account CLI
     petivity_backend.py      MQTT bridge, upload server, HTTP dashboard/API
     petivity_cli.py          ping / prime / dispense / schedule CLI
     schedule.sample.json     fictional 7-day sample schedule (UTC)
     web/index.html           local dashboard (vanilla JS/CSS, no external assets)
     web/schedule.html        compact schedule editor for HA iframe cards (/schedule)
+    web/login.html           sign-in page template
   tests/selftest.py          offline tests (paho MQTT stubbed), no hardware needed
 feeder-tools/                build/apply tools for the feeder side
   libfeeder_ctrl.c           preloaded uClibc shim (RTSP poll, GPIO quiet-IR hook,
@@ -201,6 +207,40 @@ To revert: restore your backup and remove `/userdata/libfeeder_ctrl.so`,
 
 ## Home Assistant
 
+### Web login (port 8099)
+
+The dashboard, API and live media are protected by a login page. Create the
+single admin account on the server — only a salted **scrypt** hash
+(`N=32768, r=8, p=1`) is written to `/data/auth.json` (mode 0600); the password
+is never stored in plaintext anywhere:
+
+```bash
+cd serverfiles
+docker compose exec petivity-local python petivity_auth.py set-password
+docker compose exec petivity-local python petivity_auth.py status
+```
+
+- Sessions use a random 256-bit token in an `HttpOnly; SameSite=Lax` cookie
+  (`Secure` when HTTPS) with a 7-day absolute / 24-hour idle lifetime;
+  changing the password invalidates existing sessions. Logout is in the
+  dashboard header.
+- Cookie-authenticated `POST`s require the `X-CSRF-Token` header (the UI does
+  this automatically). Failed logins are rate limited per IP (10 / 15 min).
+- `GET`/`HEAD` also accept **HTTP Basic auth** with the same credentials (used
+  by Home Assistant cameras and `curl -u`); Basic auth cannot POST.
+- The feeder keeps working without a browser login: `/feeder/rtsp/poll` is
+  accepted only from the feeder's IP (host in `FEEDER_RTSP_URL`, plus
+  loopback; override with `FEEDER_ALLOWED_IPS`), and object-upload links are
+  HMAC-signed (`/u/<token>/...`) so the upload endpoint rejects anything else.
+- No account configured = fail closed (login page shows the setup command).
+- HTTPS: the built-in listener is plain HTTP. Put HTTPS in front (reverse
+  proxy or TLS listener with a trusted local certificate) if credentials/cookies
+  must be protected on the wire; cookies become `Secure` automatically for
+  HTTPS requests (`X-Forwarded-Proto: https` is honored).
+- After enabling login, set **Username/Password** in the Home Assistant camera
+  integration (below) or it will receive 401 for still images/streams. The
+  `/schedule` iframe also uses the login (see below).
+
 ### MQTT entities
 
 Add the **MQTT** integration pointing at `<server-ip>:1883` with
@@ -234,11 +274,13 @@ State topics: `petivity/<DEVICE_MID>/state/<key>` (e.g. `battery`, `bowl`,
 Home Assistant 2026.6+ includes a built-in go2rtc WebRTC provider. Add a
 **Generic Camera** integration:
 
+- **Username / Password**: your port-8099 login (required; HA sends HTTP Basic
+  auth for snapshots and the stream source)
 - **Still Image URL**: `http://<server-ip>:8099/api/live/snapshot.jpg`
   (optional; served from the cached still for up to 300 s so HA thumbnail
   refreshes don't keep the camera awake; `?fresh=1` forces a real capture)
 - **Stream Source**: `http://<server-ip>:8099/api/live/native.ts`
-- No username/password; verify SSL off; leave framerate at default.
+- Verify SSL off (plain HTTP is fine on the LAN); leave framerate at default.
 
 HA passes a Generic Camera source to go2rtc as `ffmpeg:<url>` (WebRTC relay) or
 uses its HLS/PyAV stream worker on the same URL; both carry the untouched H.264
@@ -266,8 +308,11 @@ aspect_ratio: 75%
 `/schedule` is a compact standalone version of the dashboard editor (7 days +
 timezone, add/remove meals, 1/8–3/4 cup portion selects, save/discard/refresh,
 waits for feeder shadow confirmation). No HA login or custom component needed.
-An HTTPS HA dashboard will block an HTTP iframe (mixed content); use local HTTP
-HA access or put HTTPS in front of `petivity-local`.
+It uses the same web login: with a valid session cookie for the server it
+loads directly in the iframe; otherwise it shows the sign-in page and returns
+to `/schedule` afterwards. An HTTPS HA dashboard will block an HTTP iframe
+(mixed content); use local HTTP HA access or put HTTPS in front of
+`petivity-local`.
 
 ### Event recordings
 
@@ -339,11 +384,19 @@ Open `http://<server-ip>:8099/` for the dashboard:
   portion select in cups, Feed now / Prime / Refresh schedule, 7-day schedule
   editor, recent events, uploads gallery, raw diagnostics.
 
+All routes except `/login`, `/favicon.ico`, minimal `/healthz`,
+`/feeder/rtsp/poll` (feeder IPs only) and signed `PUT` upload links require a
+session cookie or (GET/HEAD only) HTTP Basic auth; cookie `POST`s also need the
+`X-CSRF-Token` header. `PUT /u/<token>/<b>/d2c/<mid>/<ot>/<file>` uploads use
+the signed links the backend returns for T=24 requests.
+
 | Method | Path | Purpose |
 |---|---|---|
+| GET/POST | `/login` | sign-in page; POST verifies credentials and sets session + CSRF cookies |
+| POST | `/logout` | end session / clear cookies (CSRF required) |
 | GET | `/` | local dashboard |
 | GET | `/schedule` | compact schedule editor (embeddable in HA iframe card) |
-| GET | `/healthz` | liveness, counters, feeder online |
+| GET | `/healthz` | liveness; minimal without auth, details with session/Basic auth |
 | GET | `/api/state` | persisted state + live/recorder status + recent recordings |
 | GET | `/api/live/status` | live state, MJPEG/native viewers, shim state, fps/errors |
 | GET | `/api/live/stream.mjpg` | MJPEG (`multipart/x-mixed-replace`) |
@@ -373,7 +426,10 @@ Environment variables (defaults shown): `ENABLE_LIVE_VIDEO=true`,
 `RECORD_RETENTION_DAYS=7`, `RECORD_MAX_CLIPS=100`,
 `DISCORD_WEBHOOK_URL=` (empty = disabled), `DISCORD_RECORDINGS_WEBHOOK_URL=`,
 `DISCORD_BATTERY_LOW_PCT=20`, `DISCORD_ALERT_COOLDOWN=300`,
-`DISCORD_MAX_UPLOAD_MB=9`.
+`DISCORD_MAX_UPLOAD_MB=9`, `AUTH_ENABLED=true`, `AUTH_SESSION_HOURS=168`,
+`AUTH_IDLE_HOURS=24`, `FEEDER_ALLOWED_IPS=` (defaults to the host in
+`FEEDER_RTSP_URL` + loopback), `UPLOAD_TOKEN_SECRET=` (else generated into
+`/data/upload_secret`).
 
 ## Testing
 
@@ -385,9 +441,10 @@ Offline self-test (stdlib + paho-mqtt stubbed): JWT/SRF and schedule/portion
 validation, upload links, state persistence and next-feed logic, HA discovery
 payloads (including the Quiet IR switch), live demand accounting
 (MJPEG/native/snapshot), recorder trigger and retention bookkeeping, Discord
-alert rules + JSON/multipart webhook delivery against a local test server, and
-the HTTP API/schedule/recordings/notifications serving. No feeder or network
-required.
+alert rules + JSON/multipart webhook delivery against a local test server,
+password hashing/sessions/rate limiting/CLI, login/logout/CSRF/Basic auth,
+signed upload links and protected-route behavior, and the HTTP
+API/schedule/recordings/notifications serving. No feeder or network required.
 
 ## Security and privacy
 
@@ -399,10 +456,13 @@ required.
   device — keep it on an isolated IoT VLAN, never forward ADB/RTSP/MQTT ports
   to the internet. Block the feeder's WAN access in your firewall once local
   operation is verified.
-- `petivity-local` has no web authentication; keep port 8099 on the LAN only.
-  Port 8883 accepts anonymous TLS clients inside the tunnel by design (the
-  local broker cannot validate the feeder's cloud client certificate); restrict
-  it to the feeder's IP.
+- `petivity-local` has a built-in login (scrypt-hashed password in
+  `/data/auth.json`, session cookies + CSRF, rate-limited login, signed feeder
+  upload links). Keep port 8099 on the LAN only and add HTTPS (reverse proxy or
+  TLS listener) if credentials/cookies must be protected on the wire. Port 8883
+  accepts anonymous TLS clients inside the tunnel by design (the local broker
+  cannot validate the feeder's cloud client certificate); restrict it to the
+  feeder's IP.
 - The generated local CA private key (`certs/ca.key`) and server key must stay
   private. Do not regenerate certificates after patching the feeder without
   re-patching its embedded CA slots.

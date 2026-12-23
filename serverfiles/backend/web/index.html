@@ -107,6 +107,7 @@
     <span class="pill" id="onlinePill"><span class="dot"></span><span id="onlineText">connecting…</span></span>
     <span class="pill" id="nextFeedPill">Next feed: —</span>
     <span class="pill" id="updatedPill">Updated: —</span>
+    <button class="tiny" id="btnLogout" title="Sign out of this browser">Log out</button>
   </div>
 </header>
 <main>
@@ -301,12 +302,19 @@
   function shadowKey(sh) {
     try { return JSON.stringify({ tz: sh.TZN || "", sch: sh.SCH || {} }); } catch { return ""; }
   }
+  const readCookie = (name) => {
+    const m = document.cookie.match(new RegExp("(?:^|; )" + name.replace(/[.$?*|{}()\[\]\\\/+^]/g, "\\$&") + "=([^;]*)"));
+    return m ? decodeURIComponent(m[1]) : "";
+  };
+  const csrfToken = () => readCookie("petivity_csrf");
+  const gotoLogin = () => { location.href = "/login?next=" + encodeURIComponent(location.pathname + location.search + location.hash); };
 
   async function api(path, body) {
     const res = await fetch(path, {
-      method: "POST", headers: { "Content-Type": "application/json" },
+      method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken() },
       body: JSON.stringify(body || {})
     });
+    if (res.status === 401) { gotoLogin(); throw new Error("Login required"); }
     let data = {};
     try { data = await res.json(); } catch {}
     if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
@@ -605,6 +613,7 @@
   async function refresh() {
     try {
       const res = await fetch("/api/state", { cache: "no-store" });
+      if (res.status === 401) { gotoLogin(); return; }
       if (!res.ok) throw new Error("HTTP " + res.status);
       state = await res.json();
       render();
@@ -616,6 +625,16 @@
   }
 
   // ---------------- actions ----------------
+  $("btnLogout").addEventListener("click", async () => {
+    try {
+      await fetch("/logout", {
+        method: "POST",
+        headers: { "X-CSRF-Token": csrfToken(), "Content-Type": "application/json" },
+        body: "{}"
+      });
+    } catch (e) { /* ignore */ }
+    location.href = "/login";
+  });
   let notifBusy = false;
   $("btnNotifTest").addEventListener("click", async () => {
     notifBusy = true; renderNotifications();

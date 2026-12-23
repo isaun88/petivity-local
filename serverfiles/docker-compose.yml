@@ -33,6 +33,11 @@ services:
       HTTP_PORT: "8099"
       DATA_DIR: /data
       ENABLE_UPLOAD_RESPONDER: ${ENABLE_UPLOAD_RESPONDER:-true}
+      # Web login (create the account with petivity_auth.py set-password).
+      AUTH_ENABLED: ${AUTH_ENABLED:-true}
+      AUTH_IDLE_HOURS: ${AUTH_IDLE_HOURS:-24}
+      AUTH_SESSION_HOURS: ${AUTH_SESSION_HOURS:-168}
+      FEEDER_ALLOWED_IPS: ${FEEDER_ALLOWED_IPS:-}
       # Optional Discord notifications (empty webhook URL = disabled).
       DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL:-}
       DISCORD_RECORDINGS_WEBHOOK_URL: ${DISCORD_RECORDINGS_WEBHOOK_URL:-}
