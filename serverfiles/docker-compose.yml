@@ -38,6 +38,7 @@ services:
       DISCORD_RECORDINGS_WEBHOOK_URL: ${DISCORD_RECORDINGS_WEBHOOK_URL:-}
       DISCORD_BATTERY_LOW_PCT: ${DISCORD_BATTERY_LOW_PCT:-20}
       DISCORD_ALERT_COOLDOWN: ${DISCORD_ALERT_COOLDOWN:-300}
+      DISCORD_MAX_UPLOAD_MB: ${DISCORD_MAX_UPLOAD_MB:-9}
       TZ: ${TZ:-UTC}
     ports:
       # HTTP upload endpoint + /healthz + dashboard. Must be reachable from the feeder.
