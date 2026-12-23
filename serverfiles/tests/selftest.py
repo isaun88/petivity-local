@@ -641,6 +641,8 @@ def test_backend_message_and_http() -> None:
 
             st, data = request("GET", "/")
             assert st == 200 and b"Petivity Smart Feeder" in data and b"<script>" in data
+            assert b'id="btnQuietIr"' in data and b"Quiet IR: " in data
+            assert b"is muted by the" not in data
             st, data = request("GET", "/api/state")
             s = json.loads(data); assert st == 200 and s["feeder_online"] is True and s["status"]["Battery"] == 100
             st, data = request("GET", "/healthz")
@@ -670,6 +672,20 @@ def test_backend_message_and_http() -> None:
             assert app.state.data["quiet_ir"] is True
             st, data = request("GET", "/feeder/rtsp/poll?cur=0&ret=0")
             assert st == 200 and data == b"0 1 0\n"
+            # dashboard Quiet IR button endpoint (same state as the HA switch)
+            st, data = request("POST", "/api/quiet_ir", body=b'{"enabled": false}', headers={"Content-Type": "application/json"})
+            assert st == 200 and json.loads(data)["quiet_ir"] is False and app.state.data["quiet_ir"] is False
+            assert fake.published[-1][0] == "petivity/TESTDEVICE01/state/quiet_ir" or any(
+                t == "petivity/TESTDEVICE01/state/quiet_ir" and p == b"OFF" for t, p, q, r in fake.published
+            )
+            st, data = request("GET", "/feeder/rtsp/poll?cur=0&ret=0")
+            assert st == 200 and data == b"0 0 0\n"
+            st, data = request("POST", "/api/quiet_ir", body=b'{"enabled": true}', headers={"Content-Type": "application/json"})
+            assert st == 200 and json.loads(data)["quiet_ir"] is True and app.state.data["quiet_ir"] is True
+            st, data = request("GET", "/feeder/rtsp/poll?cur=0&ret=0")
+            assert st == 200 and data == b"0 1 0\n"
+            st, data = request("POST", "/api/quiet_ir", body=b'{"enabled": "bogus"}', headers={"Content-Type": "application/json"})
+            assert st == 400 and json.loads(data)["ok"] is False and app.state.data["quiet_ir"] is True
             # recording flag is forwarded to the shim (camera LED fade)
             with app.recorder._cond:
                 app.recorder._recording = True

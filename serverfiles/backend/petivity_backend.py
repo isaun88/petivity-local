@@ -746,6 +746,19 @@ class RequestHandler(BaseHTTPRequestHandler):
                 ok = self.app.notifier.submit_test()
                 self._reply_json(200 if ok else 503, {"ok": ok, "notifications": self.app.notifier.status()})
                 return
+            if path == "/api/quiet_ir":
+                raw_val = body.get("enabled", body.get("value"))
+                if isinstance(raw_val, bool):
+                    enabled = raw_val
+                elif isinstance(raw_val, str) and raw_val.strip().lower() in ("on", "1", "true", "yes", "enable", "enabled"):
+                    enabled = True
+                elif isinstance(raw_val, str) and raw_val.strip().lower() in ("off", "0", "false", "no", "disable", "disabled"):
+                    enabled = False
+                else:
+                    raise ValueError("enabled must be true/false (or ON/OFF)")
+                quiet = self.app.action_quiet_ir(enabled)
+                self._reply_json(200, {"ok": True, "quiet_ir": quiet})
+                return
             self._reply_json(404, {"ok": False, "error": "unknown API endpoint"})
         except RuntimeError as exc:
             self._reply_json(503, {"ok": False, "error": str(exc)})
@@ -1074,6 +1087,14 @@ class PetivityBackend:
         self._last_shadow_req = time.time()
         return self._send_c2d(T_SCHEDULE_SHADOW, wrap_shadow_request(self.cfg.account_id, self.cfg.device_mid, self.cfg.device_mk))
 
+    def action_quiet_ir(self, enabled: bool, source: str = "web") -> bool:
+        """Persist the Quiet IR setting (HA switch / dashboard button)."""
+        value = bool(enabled)
+        self.state.set_quiet_ir(value)
+        LOG.info("quiet IR mode %s (%s)", "enabled" if value else "disabled", source)
+        self._sync_state()
+        return value
+
     def action_schedule(self, schedule_obj: Any) -> dict[str, Any]:
         payload = build_schedule_wrapper(self.cfg.account_id, self.cfg.device_mid, self.cfg.device_mk, schedule_obj)
         self._send_c2d(T_SCHEDULE_SHADOW, payload)
@@ -1252,14 +1273,12 @@ class PetivityBackend:
             elif cmd == "quiet_ir":
                 value = text.strip().lower()
                 if value in ("on", "1", "true", "yes", "enable", "enabled"):
-                    self.state.set_quiet_ir(True)
+                    self.action_quiet_ir(True, source="mqtt")
                 elif value in ("off", "0", "false", "no", "disable", "disabled"):
-                    self.state.set_quiet_ir(False)
+                    self.action_quiet_ir(False, source="mqtt")
                 else:
                     LOG.warning("rejected quiet_ir=%r", text[:40])
                     return
-                LOG.info("quiet IR mode %s", "enabled" if self.state.data.get("quiet_ir") else "disabled")
-                self._sync_state()
             elif cmd == "ping":
                 self.action_ping()
             else:

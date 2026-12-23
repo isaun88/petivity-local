@@ -334,9 +334,10 @@ reference).
 
 Open `http://<server-ip>:8099/` for the dashboard:
 
-- Status cards, Live camera (Watch live MJPEG, Stop, Snapshot), Recordings
-  gallery, Feed portion select in cups, Feed now / Prime / Refresh schedule,
-  7-day schedule editor, recent events, uploads gallery, raw diagnostics.
+- Status cards, Live camera (Watch live MJPEG, Stop, Snapshot, Quiet IR
+  toggle), Recordings gallery, Notifications (Discord status + test), Feed
+  portion select in cups, Feed now / Prime / Refresh schedule, 7-day schedule
+  editor, recent events, uploads gallery, raw diagnostics.
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -357,6 +358,7 @@ Open `http://<server-ip>:8099/` for the dashboard:
 | POST | `/api/request_shadow` | request schedule shadow |
 | POST | `/api/schedule` `{V,TZN,SCH}` or `SCH` | replace whole-week schedule |
 | POST | `/api/notifications/test` | queue a Discord test notification (400 if disabled) |
+| POST | `/api/quiet_ir` `{"enabled":true\|false}` | toggle Quiet IR (same setting as the HA switch) |
 
 Environment variables (defaults shown): `ENABLE_LIVE_VIDEO=true`,
 `FEEDER_RTSP_URL=rtsp://192.0.2.20:554/live/0`, `LIVE_IDLE_STOP=8`,

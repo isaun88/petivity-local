@@ -44,6 +44,7 @@
   button:hover { border-color: var(--accent); }
   button.primary { background: var(--accent2); border-color: var(--accent); color: #fff; font-weight: 600; }
   button.danger:hover { border-color: var(--bad); }
+  button.quiet-on { border-color: var(--good); color: var(--good); }
   button:disabled { opacity: .5; cursor: default; }
   input, select { background: #10151d; color: var(--text); border: 1px solid var(--border); border-radius: 8px;
     padding: 7px 9px; font: inherit; }
@@ -132,6 +133,7 @@
             <button class="primary" id="btnLive">Watch live</button>
             <button id="btnLiveStop" disabled>Stop</button>
             <button id="btnSnap">Snapshot</button>
+            <button id="btnQuietIr" title="Suppress the camera's IR-cut filter click">Quiet IR: …</button>
           </div>
           <div class="kv"><span>Stream state</span><span id="liveStateText">—</span></div>
           <div class="kv"><span>Viewers / rate</span><span id="liveRateText">—</span></div>
@@ -173,8 +175,7 @@
       </div>
       <div class="small" style="margin-top:8px">
         Alerts (jam, tipped over, food low/empty, AC power loss, low battery) and finished cat recordings are posted to the
-        Discord webhook configured in <code>.env</code> (<code>DISCORD_WEBHOOK_URL</code>). The camera's day/night filter click
-        is muted by the <b>Quiet IR</b> switch in Home Assistant (or <code>quiet_ir</code> in the state file).
+        Discord webhook configured in <code>.env</code> (<code>DISCORD_WEBHOOK_URL</code>).
       </div>
     </div>
   </section>
@@ -275,6 +276,7 @@
   let liveOn = false;
   let liveImgAttached = false;
   let snapOn = false;
+  let quietBusy = false;
   let recListKey = "";
   function toast(msg, isErr = false) {
     const el = $("toast");
@@ -468,6 +470,15 @@
     $("liveErrText").className = lv.last_error ? "bad" : "muted";
     $("btnLive").disabled = liveOn || lv.enabled === false;
     $("btnLiveStop").disabled = !liveOn;
+    const qi = !!state.quiet_ir;
+    const qiBtn = $("btnQuietIr");
+    qiBtn.textContent = "Quiet IR: " + (qi ? "ON" : "OFF");
+    qiBtn.classList.toggle("quiet-on", qi);
+    qiBtn.setAttribute("aria-pressed", qi ? "true" : "false");
+    qiBtn.title = qi
+      ? "Quiet IR is ON: the camera's IR-cut filter only clicks on a real day/night change. Click to disable (stock clicking)."
+      : "Quiet IR is OFF: stock clicking on every camera open/close. Click to enable quiet mode.";
+    qiBtn.disabled = quietBusy;
     const base = location.origin;
     $("liveUrls").textContent = `MJPEG (HA MJPEG IP Camera / browser): ${base}/api/live/stream.mjpg  ·  snapshot: ${base}/api/live/snapshot.jpg  ·  RTSP (LAN): ${lv.rtsp_url || "rtsp://<FEEDER_IP>:554/live/0"}`;
   }
@@ -681,6 +692,18 @@
   $("btnLive").addEventListener("click", startLiveView);
   $("btnLiveStop").addEventListener("click", () => stopLiveView(false));
   $("btnSnap").addEventListener("click", takeSnapshot);
+  $("btnQuietIr").addEventListener("click", async () => {
+    if (!state || quietBusy) return;
+    const want = !state.quiet_ir;
+    quietBusy = true; renderLive();
+    try {
+      await api("/api/quiet_ir", { enabled: want });
+      state.quiet_ir = want;
+      toast("Quiet IR " + (want ? "enabled" : "disabled"));
+      await refresh();
+    } catch (e) { toast("Quiet IR change failed: " + e.message, true); }
+    finally { quietBusy = false; renderLive(); }
+  });
   $("liveImg").addEventListener("error", () => {
     if (!liveOn) return;
     toast("Live view stream failed — see live status/errors below", true);
