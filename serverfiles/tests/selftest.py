@@ -1,0 +1,531 @@
+#!/usr/bin/env python3
+"""Offline self-test for the petivity-local backend/protocol code.
+
+Runs with only the Python standard library: paho-mqtt is stubbed so this can be
+run on the workstation before building the Docker image.
+
+    python serverfiles/tests/selftest.py
+"""
+from __future__ import annotations
+
+import base64
+import http.client
+import json
+import sys
+import tempfile
+import threading
+import time
+import types
+import urllib.parse
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+BACKEND_DIR = Path(__file__).resolve().parents[1] / "backend"
+sys.path.insert(0, str(BACKEND_DIR))
+
+
+def install_paho_stub() -> None:
+    paho = types.ModuleType("paho")
+    paho.__path__ = []
+    mqtt_pkg = types.ModuleType("paho.mqtt")
+    mqtt_pkg.__path__ = []
+    client_mod = types.ModuleType("paho.mqtt.client")
+
+    class _Info:
+        rc = 0
+        mid = 1
+
+        def wait_for_publish(self, timeout=None):
+            return None
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            self.on_connect = None
+            self.on_disconnect = None
+            self.on_message = None
+            self.published = []
+            self.subscribed = []
+
+        def username_pw_set(self, *args, **kwargs):
+            pass
+
+        def reconnect_delay_set(self, *args, **kwargs):
+            pass
+
+        def will_set(self, *args, **kwargs):
+            pass
+
+        def connect(self, *args, **kwargs):
+            pass
+
+        def loop_start(self):
+            pass
+
+        def loop_stop(self):
+            pass
+
+        def loop_forever(self, *args, **kwargs):
+            pass
+
+        def disconnect(self):
+            pass
+
+        def subscribe(self, topic, qos=0):
+            self.subscribed.append((topic, qos))
+            return (0, 1)
+
+        def publish(self, topic, payload=None, qos=0, retain=False):
+            if isinstance(payload, str):
+                payload = payload.encode()
+            self.published.append((topic, payload, qos, retain))
+            return _Info()
+
+    client_mod.Client = Client
+    client_mod.CallbackAPIVersion = type("CallbackAPIVersion", (), {"VERSION2": 2})
+    client_mod.MQTTv311 = 4
+    client_mod.MQTT_ERR_SUCCESS = 0
+    mqtt_pkg.client = client_mod
+    paho.mqtt = mqtt_pkg
+    sys.modules["paho"] = paho
+    sys.modules["paho.mqtt"] = mqtt_pkg
+    sys.modules["paho.mqtt.client"] = client_mod
+
+
+install_paho_stub()
+
+import petivity_proto as proto  # noqa: E402
+import petivity_state as state_mod  # noqa: E402
+import petivity_ha as ha  # noqa: E402
+import petivity_live as live_mod  # noqa: E402
+import petivity_backend as backend  # noqa: E402
+
+
+def b64url_decode(s: str) -> bytes:
+    s += "=" * (-len(s) % 4)
+    return base64.urlsafe_b64decode(s.encode())
+
+
+def test_jwt_and_srf() -> None:
+    claims = proto.make_srf_claims(
+        "42", "TESTDEVICE01", "DispenseNow", {"portion": 2}, ttl=300, now=1_800_000_000
+    )
+    assert claims["aud"] == "42_TESTDEVICE01"
+    assert claims["iss"] == "CatFeederBackend"
+    assert claims["exp"] == 1_800_000_300
+    assert claims["fpar"] == {"v": "1.0.0", "portion": 2}
+    token = proto.make_unsigned_jwt(claims)
+    assert token.endswith("."), "empty signature segment (trailing dot) is required"
+    h, p, s = token.split(".")
+    assert s == ""
+    assert json.loads(b64url_decode(h)) == {"alg": "none", "typ": "JWT"}
+    assert json.loads(b64url_decode(p)) == claims
+
+    w = proto.wrap_dispense_now("42", "TESTDEVICE01", 2, now=1_800_000_000)
+    assert w["T"] == 23 and w["P"] == 1 and w["MID"] == "TESTDEVICE01"
+    got = json.loads(b64url_decode(w["M"]["SM"].split(".")[1]))
+    assert got["sub"] == "DispenseNow" and got["fpar"]["portion"] == 2
+    assert proto.wrap_ping("42", "TESTDEVICE01")["M"]["SM"].count(".") == 2
+    assert proto.wrap_priming("42", "TESTDEVICE01")["M"]["SM"].endswith(".")
+
+    # portions: protocol units are 1/8 cup (1..6, official range 1/8..3/4 cup)
+    assert proto.validate_portion_units(1) == 1 and proto.validate_portion_units("6") == 6
+    assert proto.cups_to_portion_units(0.125) == 1 and proto.cups_to_portion_units("0.75") == 6
+    assert proto.portion_units_to_cups(2) == 0.25 and proto.portion_cups_text(3) == "0.375"
+    assert proto.portion_cups_text(6) == "0.75" and "3/4 cup" in proto.portion_label(6)
+    assert len(proto.portion_options()) == 6 and proto.portion_options()[0]["label"].startswith("1/8 cup")
+    for bad in (0, 7, 0.25, True, "1.5"):
+        try:
+            proto.validate_portion_units(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"invalid portion units accepted: {bad!r}")
+    for bad in (0.1, 0.2, 1.0, "abc", True):
+        try:
+            proto.cups_to_portion_units(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"invalid cups accepted: {bad!r}")
+    assert proto.wrap_dispense_now("42", "TESTDEVICE01", 6)["T"] == 23
+    try:
+        proto.wrap_dispense_now("42", "TESTDEVICE01", 7)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("wrap_dispense_now accepted 7 units (> 3/4 cup)")
+
+
+def test_schedule() -> None:
+    sample = json.loads((BACKEND_DIR / "schedule.sample.json").read_text())
+    w = proto.build_schedule_wrapper("42", "TESTDEVICE01", "US", sample)
+    assert w["T"] == 15 and w["M"]["TZN"] == "UTC"
+    assert w["M"]["V"] == "1.1.0" and len(w["M"]["SCH"]) == 7
+    assert w["M"]["SCH"]["Monday"][1] == {"time": "1800", "num": 1}
+    try:
+        proto.build_schedule_wrapper("42", "TESTDEVICE01", "US", {"Monday": [{"time": "07:30", "num": 2}]})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("invalid time was accepted")
+
+
+def test_schedule_errors() -> None:
+    for bad in [
+        {"Funday": []},
+        {"Monday": [{"time": "2400", "num": 1}]},
+        {"Monday": [{"time": "0800", "num": 0}]},
+        {"Monday": [{"time": "0800", "num": 7}]},
+        {"Monday": [{"time": "0800", "num": 1}, {"time": "0800", "num": 2}]},
+    ]:
+        try:
+            proto.validate_schedule(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"invalid schedule accepted: {bad}")
+    ok = proto.validate_schedule({"Monday": [{"time": 800, "num": "1"}], "Tuesday": [], "Wednesday": [{"time": "1600", "num": 6}]})
+    assert ok["Monday"] == [{"time": "0800", "num": 1}] and ok["Tuesday"] == []
+    assert ok["Wednesday"] == [{"time": "1600", "num": 6}]
+    req = proto.build_schedule_wrapper("42", "TESTDEVICE01", "US", {})
+    assert req["T"] == 15 and req["M"] == {}
+
+
+def test_upload_link_and_response() -> None:
+    link = proto.make_upload_link("http://192.0.2.50:8099/", "42", "TESTDEVICE01", "Image", 1798000000)
+    assert link.startswith("http://192.0.2.50:8099/42/d2c/TESTDEVICE01/Image/")
+    assert proto.extract_ot_from_url(link) == "Image"
+    l2 = proto.make_upload_link("http://192.0.2.50:8099", "42", "TESTDEVICE01", "LoadCell", 1798000000)
+    assert proto.extract_ot_from_url(l2 + "?ignored=1") == "LoadCell"
+    r = proto.wrap_upload_response("42", "TESTDEVICE01", "US", link)
+    assert r["T"] == 24 and r["B"] == 42 and r["M"] == {"ST": "OK", "LNK": link}
+
+
+def test_next_feed() -> None:
+    tz = ZoneInfo("UTC")
+    # 2026-12-21 is a Monday
+    now = datetime(2026, 12, 21, 6, 0, tzinfo=tz).timestamp()
+    shadow = {"TZN": "UTC", "SCH": {"Monday": [{"time": "0800", "num": 1}, {"time": "1600", "num": 2}]}}
+    ts, iso = state_mod.compute_next_feed(shadow, now=now)
+    expected = datetime(2026, 12, 21, 8, 0, tzinfo=tz).timestamp()
+    assert abs(ts - expected) < 1 and iso.endswith("Z"), (ts, expected, iso)
+    # after the last meal of the week it wraps to next week
+    now2 = datetime(2026, 12, 21, 17, 0, tzinfo=tz).timestamp()
+    ts2, iso2 = state_mod.compute_next_feed(shadow, now=now2)
+    expected2 = datetime(2026, 12, 28, 8, 0, tzinfo=tz).timestamp()
+    assert abs(ts2 - expected2) < 1, (ts2, expected2)
+    assert state_mod.compute_next_feed({"TZN": "Invalid/Zone", "SCH": {}}) == (None, None)
+    assert state_mod.compute_next_feed({}) == (None, None)
+
+
+def test_state_store() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        store = state_mod.StateStore(Path(td), "TESTDEVICE01")
+        ts = 1800000000.85
+        store.touch(ts)
+        status_pl = {
+            "Battery": 100, "Bowl": True, "Jam": False, "Tip": False, "Camera": True,
+            "PIR": False, "IR": True, "RSSI": -44, "Power": "AC", "Kibble": "Normal",
+            "MN": "TestCat", "Wifi": "TestWifi", "V": "1.0.3", "CRON": 1800000000,
+            "DVI": {"HWR": "PA0.62", "MCU-FWR": "3.1.6", "SOC-FWR": "3.2.3", "TZ": "UTC"},
+        }
+        assert store.apply_d2c(29, {"P": 1, "T": 29, "M": {"SUB": 3, "PL": status_pl}}, ts) == "status"
+        disp = {"Intended": "1600", "Mode": "Scheduled", "Status": "Success", "Portion": 1, "Weight": 77.6, "EC": 1200, "CRON": 1800000054, "V": "1.1.0"}
+        assert store.apply_d2c(29, {"P": 1, "T": 29, "M": {"SUB": 4, "PL": disp}}, ts + 50) == "dispense"
+        shadow = {"V": "1.1.1", "TZN": "UTC", "SCH": {"Sunday": [{"time": "0800", "num": 1}]}}
+        assert store.apply_d2c(15, {"P": 1, "T": 15, "M": shadow}, ts + 60) == "shadow"
+        assert store.apply_d2c(1, {"P": 5, "T": 1, "M": {"DVI": {"MOD": "RV1106", "FWR": "3.2.3"}}}, ts + 61) == "device_info"
+        store.add_upload("Image", "x.jpg", 1234, "/uploads/Image/x.jpg")
+        snap = store.snapshot()
+        assert snap["status"]["Battery"] == 100 and snap["status"]["MN"] == "TestCat"
+        assert snap["last_dispense"]["Status"] == "Success"
+        assert snap["shadow"]["V"] == "1.1.1" and snap["next_feed_iso"] and snap["next_feed_iso"].endswith("Z")
+        assert len(snap["events"]) == 1 and snap["events"][0]["kind"] == "dispense"
+        assert snap["uploads"][0]["filename"] == "x.jpg"
+        # reload from disk
+        store2 = state_mod.StateStore(Path(td), "TESTDEVICE01")
+        assert store2.snapshot()["shadow"]["V"] == "1.1.1"
+        assert store2.set_feed_portion(3) and store2.snapshot()["feed_portion"] == 3
+        assert store2.set_feed_portion(6) and store2.snapshot()["feed_portion"] == 6
+        assert not store2.set_feed_portion(0) and not store2.set_feed_portion(7) and not store2.set_feed_portion(True)
+
+
+def test_ha_payloads_and_discovery() -> None:
+    data = {
+        "status": {
+            "Battery": 100, "Power": "AC", "Kibble": "Normal", "MN": "TestCat", "RSSI": -44,
+            "Wifi": "TestWifi", "Bowl": True, "Jam": False, "Tip": False, "Camera": True,
+            "PIR": False, "IR": True, "V": "1.0.3",
+            "DVI": {"HWR": "PA0.62", "MCU-FWR": "3.1.6", "SOC-FWR": "3.2.3", "TZ": "UTC"},
+        },
+        "status_ts": 1800000000.85,
+        "shadow": {"V": "1.1.1", "TZN": "UTC", "SCH": {"Sunday": []}},
+        "next_feed_iso": "2026-12-27T16:00:00Z",
+        "last_dispense": {"Status": "Success", "Portion": 1},
+        "feed_portion": 2,
+    }
+    out = ha.build_state_payloads(data)
+    assert out["battery"] == "100" and out["bowl"] == "ON" and out["jam"] == "OFF"
+    assert out["rssi"] == "-44" and out["mcu_fw"] == "3.1.6" and out["next_feed"].endswith("Z")
+    assert json.loads(out["shadow"])["V"] == "1.1.1" and json.loads(out["last_dispense"])["Status"] == "Success"
+    assert out["feed_portion"] == "0.25" and out["last_status"].endswith("Z")
+    assert ha.build_state_payloads({"feed_portion": 6})["feed_portion"] == "0.75"
+    assert ha.build_state_payloads({"feed_portion": 99})["feed_portion"] == "0.125"
+
+    cfg = types.SimpleNamespace(device_mid="TESTDEVICE01", ha_discovery_prefix="homeassistant")
+    msgs = ha.build_discovery_messages(cfg)
+    topics = [t for t, _ in msgs]
+    assert len(topics) == len(set(topics)), "duplicate discovery topics"
+    assert "homeassistant/sensor/petivity_testdevice01/battery/config" in topics
+    assert "homeassistant/number/petivity_testdevice01/feed_portion/config" in topics
+    assert "homeassistant/button/petivity_testdevice01/feed_now/config" in topics
+    for t, c in msgs:
+        assert c["device"]["identifiers"] == ["petivity_testdevice01"]
+        assert c["availability_topic"] == "petivity/TESTDEVICE01/availability"
+        assert c["unique_id"].startswith("petivity_testdevice01_")
+        json.dumps(c)
+    num_cfg = dict(msgs)["homeassistant/number/petivity_testdevice01/feed_portion/config"]
+    assert num_cfg["min"] == 0.125 and num_cfg["max"] == 0.75 and num_cfg["step"] == 0.125
+    assert num_cfg["unit_of_measurement"] == "cup"
+
+
+def test_live_manager_demand() -> None:
+    lv = live_mod.LiveVideoManager("rtsp://192.0.2.20:554/live/0", idle_stop=1.0)
+    st = lv.status()
+    assert st["enabled"] is True and st["state"] == "idle" and st["desired"] is False
+    assert lv.shim_poll(0, 0) == 0
+    st = lv.status()
+    assert st["shim_online"] is True and st["shim_reported_running"] == 0
+
+    lv.register_viewer()
+    assert lv.shim_poll(0, 0) == 1
+    assert lv.status()["desired"] is True and lv.status()["viewers"] == 1
+    assert lv.shim_poll(1, 0) == 1
+    assert lv.status()["shim_reported_running"] == 1
+
+    lv.unregister_viewer()
+    assert lv.shim_poll(1, 0) == 1  # idle grace period
+    with lv._cond:
+        lv._demand_until = time.monotonic() - 0.01
+    assert lv.shim_poll(1, 0) == 0
+
+    lv.enabled = False
+    lv.register_viewer()
+    assert lv.shim_poll(0, 0) == 0 and lv.status()["state"] == "disabled"
+    lv.unregister_viewer()
+    lv.enabled = True
+    assert lv.snapshot(timeout=0.05) is None  # 1s min timeout but no frames produced
+
+
+def test_live_manager_native_demand() -> None:
+    lv = live_mod.LiveVideoManager("rtsp://192.0.2.20:554/live/0", idle_stop=1.0)
+    assert lv.status()["native_url"] == "/api/live/native.ts"
+    lv.register_native_viewer()
+    assert lv.shim_poll(0, 0) == 1
+    assert lv.status()["native_viewers"] == 1 and lv.status()["desired"] is True
+    with lv._cond:
+        now = time.monotonic()
+        assert lv._desired_locked(now) is True
+        assert lv._decode_desired_locked(now) is False  # no wasted MJPEG decode
+    assert lv.wait_rtsp_ready(0.01) is False  # shim still reports stopped
+    lv.shim_poll(1, 0)
+    assert lv.wait_rtsp_ready(0.2) is True
+    lv.native_session_opened()
+    st = lv.status()
+    assert st["native_streams"] == 1 and st["state"] == "streaming" and st["shim_reported_running"] == 1
+    lv.native_session_closed()
+    assert lv.status()["native_streams"] == 0
+    lv.unregister_native_viewer()
+    assert lv.shim_poll(1, 0) == 1  # idle grace
+    with lv._cond:
+        lv._demand_until = time.monotonic() - 0.01
+    assert lv.shim_poll(1, 0) == 0
+
+
+class FakeMsg:
+    def __init__(self, topic, payload, qos=1, retain=False):
+        self.topic = topic
+        self.payload = payload if isinstance(payload, bytes) else payload.encode()
+        self.qos = qos
+        self.retain = retain
+
+
+def test_backend_message_and_http() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        cfg = backend.Settings(
+            mqtt_host="mosquitto", mqtt_port=1883, mqtt_username="petivity", mqtt_password="secret",
+            mqtt_client_id="test", account_id="42", device_mid="TESTDEVICE01",
+            device_topic_id="42_TESTDEVICE01", device_mk="US",
+            public_base_url="http://192.0.2.50:8099", http_port=0, data_dir=Path(td),
+            enable_upload_responder=True, max_upload_bytes=1024 * 1024, log_level="DEBUG",
+        )
+        app = backend.PetivityBackend(cfg)
+        fake = types.SimpleNamespace(published=[])
+
+        def publish(topic, payload=None, qos=0, retain=False):
+            if isinstance(payload, str):
+                payload = payload.encode()
+            fake.published.append((topic, payload, qos, retain))
+            return types.SimpleNamespace(rc=0, mid=len(fake.published))
+
+        fake.publish = publish
+        app.client = fake
+        app._connected = True
+
+        def msgs():
+            return [(t, p, q, r) for (t, p, q, r) in fake.published if t.startswith("messages/")]
+
+        req = {"P": 2, "MID": "TESTDEVICE01", "MK": "US", "B": 42, "T": 24, "M": {"OT": "Image", "CRON": 1798000000}}
+        app._handle_message(fake, FakeMsg("messages/42/24/TESTDEVICE01/d2c", json.dumps(req)))
+        published = [x for x in fake.published if x[0] == "messages/42/24/42_TESTDEVICE01/c2d"]
+        assert len(published) == 1, fake.published
+        topic, payload, qos, retain = published[0]
+        resp = json.loads(payload)
+        assert resp["T"] == 24 and resp["M"]["ST"] == "OK" and qos == 1 and retain is False
+        link = resp["M"]["LNK"]
+        assert link.startswith("http://192.0.2.50:8099/42/d2c/TESTDEVICE01/Image/")
+        assert proto.extract_ot_from_url(link) == "Image"
+
+        # status message updates state and publishes HA state topics + availability
+        status = {"B": 42, "M": {"SUB": 3, "PL": {"Battery": 100, "Bowl": True, "DVI": {"TZ": "UTC"}}},
+                  "MID": "TESTDEVICE01", "P": 1, "T": 29}
+        app._handle_message(fake, FakeMsg("messages/42/29/TESTDEVICE01/d2c", json.dumps(status)))
+        assert any(t == "petivity/TESTDEVICE01/state/battery" and p == b"100" for t, p, q, r in fake.published)
+        assert any(t == "petivity/TESTDEVICE01/availability" and p == b"online" for t, p, q, r in fake.published)
+
+        # LoadCell request gets a link too
+        req2 = dict(req, M={"OT": "LoadCell", "CRON": 1798000000})
+        app._handle_message(fake, FakeMsg("messages/42/24/TESTDEVICE01/d2c", json.dumps(req2)))
+        lc = [json.loads(p) for t, p, q, r in fake.published if t == "messages/42/24/42_TESTDEVICE01/c2d"][-1]
+        assert proto.extract_ot_from_url(lc["M"]["LNK"]) == "LoadCell"
+
+        # HA command topics -> device c2d commands
+        app._handle_message(fake, FakeMsg("petivity/TESTDEVICE01/cmd/feed_portion", "0.25"))
+        assert app.state.data["feed_portion"] == 2
+        app._handle_message(fake, FakeMsg("petivity/TESTDEVICE01/cmd/feed_portion", "2"))
+        assert app.state.data["feed_portion"] == 2
+        before = len(msgs())
+        app._handle_message(fake, FakeMsg("petivity/TESTDEVICE01/cmd/feed_now", "PRESS"))
+        sent = msgs()[before:]
+        assert len(sent) == 1 and sent[0][0] == "messages/42/23/42_TESTDEVICE01/c2d"
+        j = json.loads(sent[0][1]); claims = json.loads(b64url_decode(j["M"]["SM"].split(".")[1]))
+        assert claims["sub"] == "DispenseNow" and claims["fpar"]["portion"] == 2
+
+        # HTTP server
+        srv = backend.UploadHTTPServer(("127.0.0.1", 0), backend.RequestHandler)
+        srv.backend = app
+        app.httpd = srv
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        port = srv.server_address[1]
+        try:
+            def request(method, path, body=None, headers=None):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request(method, path, body=body, headers=headers or {})
+                r = conn.getresponse(); data = r.read(); st = r.status; conn.close()
+                return st, data
+
+            st, data = request("GET", "/")
+            assert st == 200 and b"Petivity Smart Feeder" in data and b"<script>" in data
+            st, data = request("GET", "/api/state")
+            s = json.loads(data); assert st == 200 and s["feeder_online"] is True and s["status"]["Battery"] == 100
+            st, data = request("GET", "/healthz")
+            h = json.loads(data); assert st == 200 and h["ok"] is True and h["feeder_online"] is True
+            st, data = request("GET", "/api/live/status")
+            lv = json.loads(data); assert st == 200 and lv["ok"] is True and lv["live"]["enabled"] is True
+            assert lv["live"]["state"] == "idle" and lv["live"]["shim_online"] is False
+            assert lv["live"]["native_url"] == "/api/live/native.ts" and lv["live"]["native_viewers"] == 0
+            # preload shim poll endpoint: 0 = keep RTSP stopped while nobody watches
+            st, data = request("GET", "/feeder/rtsp/poll?cur=0&ret=0")
+            assert st == 200 and data == b"0"
+            app.live.register_viewer()
+            st, data = request("GET", "/feeder/rtsp/poll?cur=0&ret=0")
+            assert st == 200 and data == b"1"
+            app.live.unregister_viewer()
+            with app.live._cond:
+                app.live._demand_until = 0.0
+            st, data = request("GET", "/feeder/rtsp/poll?cur=0&ret=0")
+            assert st == 200 and data == b"0"
+
+            # web API -> c2d commands
+            before = len(msgs())
+            st, data = request("POST", "/api/prime", body=b"{}", headers={"Content-Type": "application/json"})
+            assert st == 200 and json.loads(data)["ok"] is True
+            sent = msgs()[before:]
+            assert len(sent) == 1 and sent[0][0] == "messages/42/23/42_TESTDEVICE01/c2d"
+            claims = json.loads(b64url_decode(json.loads(sent[0][1])["M"]["SM"].split(".")[1]))
+            assert claims["sub"] == "Priming"
+
+            sample = json.loads((BACKEND_DIR / "schedule.sample.json").read_text())
+            before = len(msgs())
+            st, data = request("POST", "/api/schedule", body=json.dumps(sample).encode(), headers={"Content-Type": "application/json"})
+            assert st == 200 and json.loads(data)["ok"] is True
+            sent = msgs()[before:]
+            assert len(sent) == 1 and sent[0][0] == "messages/42/15/42_TESTDEVICE01/c2d"
+            assert json.loads(sent[0][1])["M"]["SCH"]["Monday"][0] == {"time": "0800", "num": 1}
+
+            st, data = request("POST", "/api/feed", body=b'{"portion": 3}', headers={"Content-Type": "application/json"})
+            assert st == 200 and json.loads(data)["portion"] == 3 and app.state.data["feed_portion"] == 3
+            assert json.loads(data)["cups"] == 0.375 and json.loads(data)["grams"] == 36
+            st, data = request("POST", "/api/feed", body=b'{"cups": 0.5}', headers={"Content-Type": "application/json"})
+            assert st == 200 and json.loads(data)["portion"] == 4 and app.state.data["feed_portion"] == 4
+            st, data = request("POST", "/api/feed", body=b'{"portion": 0}', headers={"Content-Type": "application/json"})
+            assert st == 400 and json.loads(data)["ok"] is False
+            st, data = request("POST", "/api/feed", body=b'{"portion": 7}', headers={"Content-Type": "application/json"})
+            assert st == 400 and json.loads(data)["ok"] is False
+            st, data = request("POST", "/api/feed", body=b'{"cups": 0.2}', headers={"Content-Type": "application/json"})
+            assert st == 400 and json.loads(data)["ok"] is False
+            st, data = request("GET", "/api/state")
+            s = json.loads(data)
+            assert s["feed_portion"] == 4 and s["feed_cups"] == 0.5 and s["feed_label"] == "1/2 cup (≈48 g)"
+            assert len(s["portion_options"]) == 6 and s["portion_options"][5]["cups"] == 0.75
+
+            # device HTTP upload via link path
+            path = urllib.parse.urlsplit(link).path
+            body = b"fake-jpeg-bytes" * 10
+            st, data = request("PUT", path, body=body, headers={"Content-Type": "application/octet-stream"})
+            assert st == 200, (st, data)
+            stored = Path(td) / "uploads" / "Image" / link.rsplit("/", 1)[-1]
+            assert stored.read_bytes() == body
+            assert app.stats["uploads"] == 1
+            st, data = request("GET", f"/uploads/Image/{stored.name}")
+            assert st == 200 and data == body
+            # upload recorded in state & exposed in API
+            st, data = request("GET", "/api/state")
+            ups = json.loads(data)["uploads"]
+            assert ups and ups[-1]["filename"] == stored.name and ups[-1]["url"].startswith("/uploads/Image/")
+            # duplicate upload is stored with suffix, original untouched
+            st, data = request("PUT", path, body=b"second", headers={"Content-Length": "6"})
+            assert st == 200 and stored.read_bytes() == body
+            assert len(list(stored.parent.glob(stored.name + "*"))) == 2
+
+            # logs written
+            log_files = list((Path(td) / "logs").glob("messages-*.jsonl"))
+            assert log_files and len(log_files[0].read_text().splitlines()) >= 3
+        finally:
+            srv.shutdown(); srv.server_close()
+            app.message_log.close(); app.upload_log.close()
+
+
+def main() -> int:
+    tests = [
+        test_jwt_and_srf,
+        test_schedule,
+        test_schedule_errors,
+        test_upload_link_and_response,
+        test_next_feed,
+        test_state_store,
+        test_ha_payloads_and_discovery,
+        test_live_manager_demand,
+        test_live_manager_native_demand,
+        test_backend_message_and_http,
+    ]
+    for t in tests:
+        t()
+        print("PASS", t.__name__)
+    print("ALL OK")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

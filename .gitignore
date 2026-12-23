@@ -1,0 +1,25 @@
+# secrets / generated credentials and certs
+.env
+certs/
+feeder-push/
+mosquitto/config/passwd
+mosquitto/config/certs/
+mosquitto/config/*.srl
+*.pem
+*.key
+*.crt
+
+# runtime data / logs / uploads
+data/
+logs/
+uploads/
+*.jsonl
+state.json
+
+# build artifacts
+__pycache__/
+*.pyc
+*.so
+*.exe
+*.o
+.part

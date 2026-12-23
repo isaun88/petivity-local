@@ -1,0 +1,7 @@
+.env
+data/
+certs/
+feeder-push/
+mosquitto/config/passwd
+mosquitto/config/certs/
+mosquitto/config/*.srl

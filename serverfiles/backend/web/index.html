@@ -1,0 +1,605 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Petivity Smart Feeder — Local</title>
+<style>
+  :root {
+    --bg: #0f1218; --panel: #171c25; --panel2: #1f2632; --border: #2a3342;
+    --text: #e8edf5; --muted: #8c99ad; --accent: #4da3ff; --accent2: #2f7dd1;
+    --good: #3ddc97; --warn: #ffc857; --bad: #ff6b6b;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { position: sticky; top: 0; z-index: 10; background: rgba(15,18,24,.92);
+    backdrop-filter: blur(8px); border-bottom: 1px solid var(--border); padding: 14px 22px;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 14px 22px; }
+  header h1 { font-size: 18px; margin: 0; letter-spacing: .2px; }
+  header .sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .topline { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-left: auto; }
+  .pill { display: inline-flex; align-items: center; gap: 7px; padding: 5px 11px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--panel); font-size: 12px; white-space: nowrap; }
+  .pill .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .pill.online .dot { background: var(--good); box-shadow: 0 0 8px var(--good); }
+  .pill.offline .dot { background: var(--bad); }
+  main { max-width: 1280px; margin: 0 auto; padding: 20px 22px 60px; }
+  section { margin-top: 22px; }
+  section > h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 1px; color: var(--muted); margin: 0 0 10px; }
+  .grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 13px 15px; }
+  .stat .label { color: var(--muted); font-size: 12px; }
+  .stat .value { font-size: 22px; font-weight: 600; margin-top: 2px; }
+  .stat .hint { color: var(--muted); font-size: 11px; margin-top: 2px; }
+  .good { color: var(--good); } .warn { color: var(--warn); } .bad { color: var(--bad); } .muted { color: var(--muted); }
+  .pill.warnpill .dot { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
+  .cols { display: grid; gap: 16px; grid-template-columns: minmax(320px, 1.1fr) minmax(320px, 1fr); align-items: start; }
+  @media (max-width: 900px) { .cols { grid-template-columns: 1fr; } }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 16px; }
+  .panel h3 { margin: 0 0 12px; font-size: 15px; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  button { background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 9px;
+    padding: 8px 13px; font: inherit; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent2); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.danger:hover { border-color: var(--bad); }
+  button:disabled { opacity: .5; cursor: default; }
+  input, select { background: #10151d; color: var(--text); border: 1px solid var(--border); border-radius: 8px;
+    padding: 7px 9px; font: inherit; }
+  input[type=number] { width: 72px; }
+  input[type=time] { width: 112px; }
+  label { color: var(--muted); font-size: 12px; }
+  .toast { position: fixed; right: 18px; bottom: 18px; z-index: 50; max-width: 420px; padding: 11px 14px;
+    border-radius: 10px; background: #1c2a3a; border: 1px solid var(--accent); display: none; box-shadow: 0 8px 30px rgba(0,0,0,.4); }
+  .toast.err { border-color: var(--bad); background: #35201f; }
+  .toast.show { display: block; }
+  .day { padding: 9px 0; border-top: 1px solid var(--border); }
+  .day:first-child { border-top: 0; }
+  .day-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+  .day-name { font-weight: 600; }
+  .entries { display: flex; flex-direction: column; gap: 6px; }
+  .entry { display: flex; gap: 7px; align-items: center; }
+  .entry .lbl { color: var(--muted); font-size: 11px; width: 34px; }
+  .tiny { padding: 5px 9px; font-size: 12px; }
+  .events { display: flex; flex-direction: column; gap: 8px; max-height: 420px; overflow: auto; }
+  .ev { border: 1px solid var(--border); border-radius: 10px; padding: 9px 11px; background: var(--panel2); }
+  .ev .t { color: var(--muted); font-size: 11px; }
+  .ev .title { font-weight: 600; margin-top: 1px; }
+  .ev pre { margin: 6px 0 0; color: var(--muted); font-size: 11px; white-space: pre-wrap; word-break: break-word; }
+  .gallery { display: grid; gap: 10px; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
+  .shot { background: var(--panel2); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; text-decoration: none; color: var(--text); }
+  .shot img { display: block; width: 100%; height: 120px; object-fit: cover; background: #000; }
+  .shot .cap { padding: 6px 8px; font-size: 11px; color: var(--muted); word-break: break-all; }
+  .filelink { display: block; padding: 10px; color: var(--accent); text-decoration: none; word-break: break-all; }
+  details { margin-top: 10px; }
+  summary { cursor: pointer; color: var(--muted); }
+  pre.json { background: #0d1117; border: 1px solid var(--border); border-radius: 9px; padding: 10px; overflow: auto; font-size: 11px; max-height: 320px; }
+  .sep { height: 1px; background: var(--border); margin: 14px 0; }
+  .small { font-size: 12px; color: var(--muted); }
+  .livewrap { display: grid; gap: 12px; grid-template-columns: minmax(300px, 1.4fr) minmax(240px, 1fr); align-items: start; }
+  @media (max-width: 820px) { .livewrap { grid-template-columns: 1fr; } }
+  .livescreen { background: #05070a; border: 1px solid var(--border); border-radius: 12px; min-height: 240px;
+    display: flex; align-items: center; justify-content: center; overflow: hidden; position: relative; }
+  .livescreen img { display: block; width: 100%; height: auto; max-height: 70vh; object-fit: contain; background: #000; }
+  .livescreen .placeholder { color: var(--muted); text-align: center; padding: 38px 18px; font-size: 13px; line-height: 1.7; }
+  .livemeta { display: grid; gap: 8px; }
+  .livemeta .kv { display: flex; justify-content: space-between; gap: 10px; border-top: 1px solid var(--border); padding-top: 7px; font-size: 12px; }
+  .livemeta .kv:first-child { border-top: 0; padding-top: 0; }
+  .livemeta .kv span:first-child { color: var(--muted); }
+  .liveurl { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; color: var(--muted);
+    background: #0d1117; border: 1px solid var(--border); border-radius: 8px; padding: 7px 9px; word-break: break-all; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Petivity Smart Feeder — Local</h1>
+    <div class="sub" id="devline">loading…</div>
+  </div>
+  <div class="topline">
+    <span class="pill" id="onlinePill"><span class="dot"></span><span id="onlineText">connecting…</span></span>
+    <span class="pill" id="nextFeedPill">Next feed: —</span>
+    <span class="pill" id="updatedPill">Updated: —</span>
+  </div>
+</header>
+<main>
+  <section>
+    <h2>Status</h2>
+    <div class="grid" id="statGrid"></div>
+  </section>
+
+  <section>
+    <h2>Live camera</h2>
+    <div class="panel">
+      <div class="livewrap">
+        <div class="livescreen" id="liveScreen">
+          <div class="placeholder" id="livePlaceholder">
+            Camera is off (stock behaviour). Live video starts the feeder's built-in RTSP stream only while watched,
+            then stops it after you close the page so PIR / cat-visit recording stays active.
+          </div>
+          <img id="liveImg" alt="Live feeder camera" style="display:none">
+          <img id="snapImg" alt="Feeder snapshot" style="display:none">
+        </div>
+        <div class="livemeta">
+          <div class="row">
+            <span class="pill" id="livePill"><span class="dot"></span><span id="livePillText">idle</span></span>
+            <button class="primary" id="btnLive">Watch live</button>
+            <button id="btnLiveStop" disabled>Stop</button>
+            <button id="btnSnap">Snapshot</button>
+          </div>
+          <div class="kv"><span>Stream state</span><span id="liveStateText">—</span></div>
+          <div class="kv"><span>Viewers / rate</span><span id="liveRateText">—</span></div>
+          <div class="kv"><span>Feeder RTSP</span><span id="liveShimText">—</span></div>
+          <div class="kv"><span>Last error</span><span id="liveErrText" class="muted">—</span></div>
+          <div class="small">
+            Auto-stops ~8 s after the last viewer leaves or a snapshot finishes. While live, the camera is held by the
+            stream (stock behaviour during live view).
+          </div>
+          <div class="liveurl" id="liveUrls">—</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="cols">
+    <div class="panel">
+      <h3>Feed controls</h3>
+      <div class="row">
+        <label for="portion">Portion</label>
+        <select id="portion"></select>
+        <button class="primary" id="btnFeed">Feed now</button>
+        <button id="btnPrime">Prime</button>
+        <button id="btnShadow">Refresh schedule</button>
+      </div>
+      <div class="small" style="margin-top:10px">
+        Feed now sends a <code>DispenseNow</code> command for the selected portion size:
+        1/8 to 3/4 cup per meal in 1/8-cup steps (1/8 cup ≈ 12 g).
+        Prime runs the priming cycle. Changes take ~1–3 s to reflect below.
+      </div>
+      <div class="sep"></div>
+      <h3 style="margin-bottom:8px">Last dispense</h3>
+      <div id="lastDispense" class="muted">No dispense event seen yet.</div>
+    </div>
+
+    <div class="panel">
+      <h3>Schedule</h3>
+      <div class="row" style="margin-bottom:10px">
+        <label for="tz">Timezone</label>
+        <input id="tz" type="text" size="22" placeholder="UTC">
+        <span class="small" id="schedHint"></span>
+      </div>
+      <div id="scheduleEditor"></div>
+      <div class="row" style="margin-top:12px">
+        <button class="primary" id="btnSaveSched">Save schedule to feeder</button>
+        <button id="btnReloadSched">Discard edits</button>
+      </div>
+      <div class="small" style="margin-top:9px">
+        Saving replaces the <b>whole week</b>; days left empty will have no meals. Times are in the device timezone shown above.
+        Portion sizes are 1/8-cup steps: 1/8 cup (≈12 g) up to 3/4 cup (≈72 g) per meal.
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Recent events</h2>
+    <div class="panel">
+      <div class="events" id="eventsList"><span class="muted">No events yet.</span></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Uploads (local)</h2>
+    <div class="panel">
+      <div class="gallery" id="gallery"><span class="muted">No uploads yet.</span></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Diagnostics</h2>
+    <div class="panel">
+      <div class="row" id="diagSummary"></div>
+      <details>
+        <summary>Raw shadow / device info / last command / errors</summary>
+        <pre class="json" id="rawState"></pre>
+      </details>
+    </div>
+  </section>
+</main>
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const DAYS = ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"];
+  // Feeder protocol `num`/`portion` = 1/8-cup units (official range 1/8 to 3/4 cup per meal).
+  const PORTIONS = [
+    { units: 1, label: "1/8 cup (≈12 g)" },
+    { units: 2, label: "1/4 cup (≈24 g)" },
+    { units: 3, label: "3/8 cup (≈36 g)" },
+    { units: 4, label: "1/2 cup (≈48 g)" },
+    { units: 5, label: "5/8 cup (≈60 g)" },
+    { units: 6, label: "3/4 cup (≈72 g)" },
+  ];
+  const clampUnits = (n) => Math.max(1, Math.min(6, Math.round(Number(n) || 1)));
+  const portionLabel = (n) => (PORTIONS[clampUnits(n) - 1] || PORTIONS[0]).label;
+  function portionOptionsHtml(selected) {
+    const sel = clampUnits(selected);
+    return PORTIONS.map(p => `<option value="${p.units}"${p.units === sel ? " selected" : ""}>${esc(p.label)}</option>`).join("");
+  }
+  let state = null;
+  let initialized = false;
+  let dirty = false;
+  let draft = {};           // {Day: [{time:"HH:MM", num:1}]}
+  let loadedShadowKey = null;
+  let awaitingShadowFrom = null;
+
+  let toastTimer = null;
+  let liveOn = false;
+  let liveImgAttached = false;
+  let snapOn = false;
+  function toast(msg, isErr = false) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.className = "toast show" + (isErr ? " err" : "");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.className = "toast"; }, 4500);
+  }
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  const fmtTime = (tsSec) => tsSec ? new Date(tsSec * 1000).toLocaleString() : "—";
+  function timeAgo(tsSec) {
+    if (!tsSec) return "—";
+    const d = Math.max(0, Date.now() / 1000 - tsSec);
+    if (d < 5) return "just now";
+    if (d < 60) return `${Math.floor(d)}s ago`;
+    if (d < 3600) return `${Math.floor(d / 60)}m ago`;
+    if (d < 86400) return `${Math.floor(d / 3600)}h ago`;
+    return `${Math.floor(d / 86400)}d ago`;
+  }
+  const hhmm = (t) => t && t.length === 4 ? `${t.slice(0,2)}:${t.slice(2)}` : (t || "00:00");
+  const toHHMM = (v) => (v || "00:00").replace(":", "").slice(0, 4).padEnd(4, "0");
+  function shadowKey(sh) {
+    try { return JSON.stringify({ tz: sh.TZN || "", sch: sh.SCH || {} }); } catch { return ""; }
+  }
+
+  async function api(path, body) {
+    const res = await fetch(path, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {})
+    });
+    let data = {};
+    try { data = await res.json(); } catch {}
+    if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  // ---------------- rendering ----------------
+  function renderStatus() {
+    const st = state.status || {};
+    const dvi = st.DVI || {};
+    const stats = [
+      ["Battery", st.Battery !== undefined ? `${st.Battery}%` : "—", ""],
+      ["Power", st.Power ?? "—", ""],
+      ["Bowl", st.Bowl === undefined ? "—" : (st.Bowl ? "Present" : "Missing"), st.Bowl === false ? "bad" : "good"],
+      ["Kibble", st.Kibble ?? "—", st.Kibble && st.Kibble !== "Normal" ? "warn" : ""],
+      ["Last cat", st.MN ?? "—", ""],
+      ["Jam", st.Jam === undefined ? "—" : (st.Jam ? "JAM" : "No"), st.Jam ? "bad" : "good"],
+      ["Tip", st.Tip === undefined ? "—" : (st.Tip ? "Tip detected" : "No"), st.Tip ? "warn" : "good"],
+      ["Camera", st.Camera === undefined ? "—" : (st.Camera ? "Active" : "Idle"), ""],
+      ["PIR", st.PIR === undefined ? "—" : (st.PIR ? "Motion" : "Clear"), ""],
+      ["IR LED", st.IR === undefined ? "—" : (st.IR ? "On" : "Off"), ""],
+      ["Wi-Fi RSSI", st.RSSI !== undefined ? `${st.RSSI} dBm` : "—", ""],
+      ["Wi-Fi", st.Wifi ?? "—", ""],
+      ["Timezone", dvi.TZ ?? "—", ""],
+      ["SoC / MCU fw", (dvi["SOC-FWR"] ?? "?") + " / " + (dvi["MCU-FWR"] ?? "?"), ""],
+    ];
+    $("statGrid").innerHTML = stats.map(([label, val, cls]) =>
+      `<div class="card stat"><div class="label">${esc(label)}</div><div class="value ${cls}">${esc(val)}</div></div>`
+    ).join("");
+
+    const nf = state.next_feed_ts ? new Date(state.next_feed_ts * 1000) : null;
+    $("nextFeedPill").textContent = nf ? "Next feed: " + nf.toLocaleString([], {weekday:"short", hour:"2-digit", minute:"2-digit"}) : "Next feed: —";
+    $("updatedPill").textContent = "Updated: " + timeAgo(state.status_ts);
+    const pill = $("onlinePill");
+    pill.className = "pill " + (state.feeder_online ? "online" : "offline");
+    $("onlineText").textContent = state.feeder_online ? "Feeder online" : "Feeder offline";
+    $("devline").textContent = `Device ${state.device_mid} · account ${state.account_id} · local only · last message ${timeAgo(state.last_d2c_ts)}`;
+  }
+
+  function renderLastDispense() {
+    const d = state.last_dispense || {};
+    const el = $("lastDispense");
+    if (!d || Object.keys(d).length === 0) { el.innerHTML = '<span class="muted">No dispense event seen yet.</span>'; return; }
+    const rows = Object.entries(d).map(([k, v]) => {
+      const val = (k === "Portion" && (typeof v === "number" || /^\d+$/.test(String(v))))
+        ? portionLabel(v)
+        : (typeof v === "object" ? JSON.stringify(v) : v);
+      return `<span class="pill">${esc(k)}: ${esc(val)}</span>`;
+    }).join(" ");
+    el.innerHTML = `<div class="row">${rows}</div><div class="small" style="margin-top:6px">${esc(fmtTime(state.last_dispense_ts))}</div>`;
+  }
+
+  function newDraftFromShadow() {
+    const sch = (state.shadow && state.shadow.SCH) || {};
+    const d = {};
+    for (const day of DAYS) {
+      const list = Array.isArray(sch[day]) ? sch[day] : [];
+      d[day] = list.map(e => ({ time: hhmm(String(e.time || "0000")), num: clampUnits(e.num) }));
+    }
+    return d;
+  }
+
+  function renderScheduleEditor(force = false) {
+    const sh = state.shadow || {};
+    const key = shadowKey(sh);
+    if (!dirty && (force || key !== loadedShadowKey)) {
+      if (awaitingShadowFrom && awaitingShadowFrom === key) {
+        // still waiting for the feeder to confirm the saved schedule
+      } else {
+        draft = newDraftFromShadow();
+        loadedShadowKey = key;
+        awaitingShadowFrom = null;
+        $("tz").value = sh.TZN || "";
+      }
+    }
+    const container = $("scheduleEditor");
+    container.innerHTML = DAYS.map(day => {
+      const entries = draft[day] || [];
+      const rows = entries.length ? entries.map((e, i) => `
+        <div class="entry">
+          <span class="lbl">Time</span><input type="time" data-day="${day}" data-idx="${i}" data-field="time" value="${esc(e.time)}">
+          <span class="lbl">Portion</span><select data-day="${day}" data-idx="${i}" data-field="num">${portionOptionsHtml(e.num)}</select>
+          <button class="tiny danger" data-remove="${day}:${i}" title="Remove">✕</button>
+        </div>`).join("") : '<div class="small">No meals scheduled</div>';
+      return `<div class="day">
+        <div class="day-head"><span class="day-name">${day}</span>
+          <button class="tiny" data-add="${day}">+ Add meal</button></div>
+        <div class="entries">${rows}</div>
+      </div>`;
+    }).join("");
+    $("schedHint").textContent = dirty ? "Unsaved changes" : (awaitingShadowFrom ? "Waiting for feeder confirmation…" : "");
+  }
+
+  function renderEvents() {
+    const evs = (state.events || []).slice().reverse().slice(0, 60);
+    const el = $("eventsList");
+    if (!evs.length) { el.innerHTML = '<span class="muted">No events yet.</span>'; return; }
+    el.innerHTML = evs.map(ev => {
+      const data = ev.data && Object.keys(ev.data).length ? JSON.stringify(ev.data) : "";
+      return `<div class="ev"><div class="t">${esc(fmtTime(ev.ts))} · ${esc(ev.kind || "")}</div>
+        <div class="title">${esc(ev.title || "")}</div>
+        ${data ? `<details><summary class="small">details</summary><pre>${esc(data)}</pre></details>` : ""}</div>`;
+    }).join("");
+  }
+
+  function fmtBytes(n) { return n > 1048576 ? (n / 1048576).toFixed(1) + " MB" : n > 1024 ? (n / 1024).toFixed(1) + " KB" : n + " B"; }
+  function renderGallery() {
+    const ups = (state.uploads || []).slice().reverse().slice(0, 60);
+    const el = $("gallery");
+    if (!ups.length) { el.innerHTML = '<span class="muted">No uploads yet.</span>'; return; }
+    el.innerHTML = ups.map(u => {
+      const cap = `${esc(u.ot)} · ${esc(fmtBytes(u.bytes || 0))} · ${esc(timeAgo(u.ts))}`;
+      if (u.ot === "Image") {
+        return `<a class="shot" href="${esc(u.url)}" target="_blank" rel="noopener"><img loading="lazy" src="${esc(u.url)}" alt="Feeding snapshot"><div class="cap">${cap}<br>${esc(u.filename)}</div></a>`;
+      }
+      return `<a class="shot" href="${esc(u.url)}" target="_blank" rel="noopener"><div class="filelink">📄 ${esc(u.ot)}<br><span class="small">${esc(u.filename)}</span></div><div class="cap">${cap}</div></a>`;
+    }).join("");
+  }
+
+  function renderRaw() {
+    $("diagSummary").innerHTML = [
+      `<span class="pill">Firmware: ${esc((state.status||{}).V ?? "—")}</span>`,
+      `<span class="pill">Shadow version: ${esc((state.shadow||{}).V ?? "—")}</span>`,
+      `<span class="pill">Shadow updated: ${esc(timeAgo(state.shadow_ts))}</span>`,
+      `<span class="pill">Events: ${(state.events||[]).length}</span>`,
+      `<span class="pill">Uploads: ${(state.uploads||[]).length}</span>`,
+    ].join(" ");
+    const diag = {
+      device_info: state.device_info || {},
+      shadow: state.shadow || {},
+      last_command_response: state.last_command_response || {},
+      last_ota_request: state.last_ota_request || {},
+      last_network_error: state.last_network_error || {},
+      last_activity: state.last_activity || {},
+      feed_portion: state.feed_portion,
+      feed_cups: state.feed_cups,
+      feed_label: state.feed_label,
+    };
+    $("rawState").textContent = JSON.stringify(diag, null, 2);
+  }
+
+  function renderLive() {
+    const lv = state.live || {};
+    const pill = $("livePill");
+    const stateTxt = lv.enabled === false ? "disabled" : (lv.state || "idle");
+    const cls = stateTxt === "streaming" ? "online" : (stateTxt === "starting" || stateTxt === "connecting" ? "warnpill" : "");
+    pill.className = "pill " + cls;
+    $("livePillText").textContent = stateTxt;
+    $("liveStateText").textContent = stateTxt + (lv.desired ? " (requested)" : "");
+    $("liveRateText").textContent = `${lv.viewers || 0} viewer(s) · ${Number(lv.fps || 0).toFixed(1)} fps` +
+      (lv.frame_age !== null && lv.frame_age !== undefined ? ` · last frame ${Number(lv.frame_age).toFixed(1)}s ago` : "");
+    if (lv.shim_last_poll) {
+      const age = Math.max(0, state.server_time - lv.shim_last_poll);
+      $("liveShimText").textContent = (lv.shim_online ? "shim online" : "shim stale") +
+        ` · reported ${lv.shim_reported_running ? "running" : "stopped"} · seen ${age.toFixed(1)}s ago`;
+    } else {
+      $("liveShimText").textContent = "no shim poll yet";
+    }
+    $("liveErrText").textContent = lv.last_error || "—";
+    $("liveErrText").className = lv.last_error ? "bad" : "muted";
+    $("btnLive").disabled = liveOn || lv.enabled === false;
+    $("btnLiveStop").disabled = !liveOn;
+    const base = location.origin;
+    $("liveUrls").textContent = `MJPEG (HA MJPEG IP Camera / browser): ${base}/api/live/stream.mjpg  ·  snapshot: ${base}/api/live/snapshot.jpg  ·  RTSP (LAN): ${lv.rtsp_url || "rtsp://<FEEDER_IP>:554/live/0"}`;
+  }
+
+  function showLivePlaceholder(text) {
+    $("livePlaceholder").style.display = "";
+    if (text) $("livePlaceholder").textContent = text;
+    $("liveImg").style.display = "none";
+    $("snapImg").style.display = "none";
+  }
+
+  function startLiveView() {
+    liveOn = true;
+    snapOn = false;
+    const img = $("liveImg");
+    $("livePlaceholder").style.display = "none";
+    $("snapImg").style.display = "none";
+    img.style.display = "block";
+    img.src = "/api/live/stream.mjpg?t=" + Date.now();
+    liveImgAttached = true;
+    renderLive();
+    toast("Requested live view — feeder camera starts in ~1–3 s");
+  }
+
+  function stopLiveView(silent) {
+    liveOn = false;
+    snapOn = false;
+    const img = $("liveImg");
+    if (liveImgAttached) {
+      img.src = "";
+      liveImgAttached = false;
+    }
+    img.style.display = "none";
+    $("snapImg").style.display = "none";
+    $("livePlaceholder").style.display = "";
+    $("livePlaceholder").textContent = "Live view stopped. The feeder's RTSP stream stops within ~8 s and normal camera monitoring resumes.";
+    renderLive();
+    if (!silent) toast("Live view stopped");
+  }
+
+  function takeSnapshot() {
+    liveOn = false;
+    if (liveImgAttached) { $("liveImg").src = ""; liveImgAttached = false; }
+    $("liveImg").style.display = "none";
+    snapOn = true;
+    const img = $("snapImg");
+    $("livePlaceholder").style.display = "none";
+    img.style.display = "block";
+    img.src = "/api/live/snapshot.jpg?t=" + Date.now();
+    toast("Requesting snapshot — camera may take a few seconds to wake");
+    renderLive();
+  }
+
+  function render() {
+    if (!state) return;
+    renderStatus();
+    renderLive();
+    renderLastDispense();
+    renderScheduleEditor(false);
+    renderEvents();
+    renderGallery();
+    renderRaw();
+    if (document.activeElement !== $("portion")) $("portion").value = String(clampUnits(state.feed_portion || 1));
+    initialized = true;
+  }
+
+  async function refresh() {
+    try {
+      const res = await fetch("/api/state", { cache: "no-store" });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      state = await res.json();
+      render();
+    } catch (e) {
+      const pill = $("onlinePill");
+      pill.className = "pill offline";
+      $("onlineText").textContent = "Backend unreachable";
+    }
+  }
+
+  // ---------------- actions ----------------
+  $("btnFeed").addEventListener("click", async () => {
+    const portion = clampUnits(Number($("portion").value));
+    if (!confirm(`Dispense ${portionLabel(portion)} now?`)) return;
+    $("btnFeed").disabled = true;
+    try { await api("/api/feed", { portion }); toast(`Feed command sent (${portionLabel(portion)})`); await refresh(); }
+    catch (e) { toast("Feed failed: " + e.message, true); }
+    finally { $("btnFeed").disabled = false; }
+  });
+  $("btnPrime").addEventListener("click", async () => {
+    if (!confirm("Run the priming cycle on the feeder now?")) return;
+    $("btnPrime").disabled = true;
+    try { await api("/api/prime", {}); toast("Priming command sent"); await refresh(); }
+    catch (e) { toast("Prime failed: " + e.message, true); }
+    finally { $("btnPrime").disabled = false; }
+  });
+  $("btnShadow").addEventListener("click", async () => {
+    try { await api("/api/request_shadow", {}); toast("Requested current schedule from feeder"); }
+    catch (e) { toast("Refresh failed: " + e.message, true); }
+  });
+
+  $("scheduleEditor").addEventListener("click", (e) => {
+    const addDay = e.target.getAttribute("data-add");
+    const rem = e.target.getAttribute("data-remove");
+    if (addDay) {
+      (draft[addDay] = draft[addDay] || []).push({ time: "08:00", num: 1 });
+      dirty = true; renderScheduleEditor(true); $("schedHint").textContent = "Unsaved changes";
+    } else if (rem) {
+      const [day, idx] = rem.split(":");
+      (draft[day] || []).splice(Number(idx), 1);
+      dirty = true; renderScheduleEditor(true); $("schedHint").textContent = "Unsaved changes";
+    }
+  });
+  function onScheduleInput(e) {
+    const day = e.target.getAttribute("data-day");
+    const idx = Number(e.target.getAttribute("data-idx"));
+    const field = e.target.getAttribute("data-field");
+    if (!day || !field || !draft[day] || !draft[day][idx]) return;
+    draft[day][idx][field] = field === "num" ? clampUnits(e.target.value) : e.target.value;
+    dirty = true; $("schedHint").textContent = "Unsaved changes";
+  }
+  $("scheduleEditor").addEventListener("input", onScheduleInput);
+  $("scheduleEditor").addEventListener("change", onScheduleInput);
+  $("tz").addEventListener("input", () => { dirty = true; $("schedHint").textContent = "Unsaved changes"; });
+  $("btnReloadSched").addEventListener("click", () => {
+    dirty = false; awaitingShadowFrom = null; loadedShadowKey = null; renderScheduleEditor(true); $("schedHint").textContent = "";
+  });
+  $("btnSaveSched").addEventListener("click", async () => {
+    const tz = $("tz").value.trim() || (state.shadow && state.shadow.TZN) || "UTC";
+    const sch = {};
+    for (const day of DAYS) {
+      sch[day] = (draft[day] || []).map(e => ({ time: toHHMM(e.time), num: clampUnits(e.num) }));
+    }
+    const body = { V: (state.shadow && state.shadow.V) || "1.1.1", TZN: tz, SCH: sch };
+    const beforeKey = shadowKey(state.shadow || {});
+    $("btnSaveSched").disabled = true;
+    try {
+      await api("/api/schedule", body);
+      toast("Schedule sent to feeder — waiting for confirmation");
+      dirty = false; awaitingShadowFrom = beforeKey;
+      loadedShadowKey = shadowKey(state.shadow || {});
+      renderScheduleEditor(true);
+      setTimeout(refresh, 1500);
+    } catch (e) { toast("Schedule save failed: " + e.message, true); }
+    finally { $("btnSaveSched").disabled = false; }
+  });
+
+  $("btnLive").addEventListener("click", startLiveView);
+  $("btnLiveStop").addEventListener("click", () => stopLiveView(false));
+  $("btnSnap").addEventListener("click", takeSnapshot);
+  $("liveImg").addEventListener("error", () => {
+    if (!liveOn) return;
+    toast("Live view stream failed — see live status/errors below", true);
+  });
+  $("snapImg").addEventListener("error", () => {
+    if (!snapOn) return;
+    snapOn = false;
+    showLivePlaceholder("Snapshot failed (no frame yet). Check the feeder/RTSP status in the panel; try again in a few seconds.");
+    toast("Snapshot failed", true);
+  });
+  $("snapImg").addEventListener("load", () => {
+    if (!snapOn) return;
+    snapOn = false;
+    renderLive();
+  });
+
+  // initial
+  const sel = $("portion");
+  for (const p of PORTIONS) { const o = document.createElement("option"); o.value = p.units; o.textContent = p.label; sel.appendChild(o); }
+  refresh();
+  setInterval(refresh, 2000);
+})();
+</script>
+</body>
+</html>
