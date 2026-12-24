@@ -858,6 +858,11 @@ def test_backend_message_and_http() -> None:
             assert b'id="nightVision"' in data and b'id="btnBowlRoi"' in data and b"Bowl ROI detection: " in data
             assert b'<option value="auto">Auto</option>' in data and b'<option value="on">On (night / IR)</option>' in data
             assert b"is muted by the" not in data
+            # settings cog: themes (default black/purple) + detection-zone debug overlay
+            assert b'data-theme="purple"' in data and b'id="btnSettings"' in data and b'id="settingsPanel"' in data
+            assert b'id="themeSelect"' in data and b"Midnight Purple (default)" in data
+            assert b'id="chkDebugZone"' in data and b"Show detection zone overlay (debug)" in data
+            assert b'id="roiOverlay"' in data and b'id="roiZone"' in data and b"Detection zone" in data
             st, data = request("GET", "/api/state")
             s = json.loads(data); assert st == 200 and s["feeder_online"] is True and s["status"]["Battery"] == 100
             st, data = request("GET", "/healthz")

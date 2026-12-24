@@ -27,8 +27,11 @@ and get on-demand native 24 fps live video plus a local web dashboard.
     Quiet IR switch, **Bowl ROI detection** switch, **Night vision mode**
     select: Auto / On / Off);
   - local web dashboard + JSON API (controls, schedule editor, events, uploads,
-    live camera, recordings, notifications, diagnostics) and an embeddable
-    `/schedule` editor for Home Assistant dashboard cards;
+    live camera, recordings, notifications, diagnostics), a **settings cog**
+    (themes — default black with purple accent, green kept for active/ON
+    states — plus a debug overlay drawing the active ROI/full-frame detection
+    zone on the live camera), and an embeddable `/schedule` editor for Home
+    Assistant dashboard cards;
   - **web login** for port 8099 (salted scrypt password hash stored server-side,
     HttpOnly session cookies, CSRF protection, login rate limiting, signed
     feeder upload links, IP-restricted feeder poll, read-only HTTP Basic auth
@@ -407,6 +410,13 @@ Open `http://<server-ip>:8099/` for the dashboard:
   Recordings gallery, Notifications (Discord status + test), Feed portion
   select in cups, Feed now / Prime / Refresh schedule, 7-day schedule editor,
   recent events, uploads gallery, raw diagnostics.
+- **Display settings (⚙ top-right)**: theme picker — **Midnight Purple**
+  default (black background with purple accent; green stays for active/ON
+  states such as live streaming and toggles ON), plus **Classic Blue**,
+  **Ember** and **Ocean** — and a debug checkbox **Show detection zone
+  overlay** that draws the active detection zone on the Live camera frame:
+  the bowl ROI rectangle when Bowl ROI detection is ON, or a dashed full-frame
+  outline when it is OFF. Preferences persist in the browser (`localStorage`).
 
 All routes except `/login`, `/favicon.ico`, minimal `/healthz`,
 `/feeder/rtsp/poll` (feeder IPs only) and signed `PUT` upload links require a
