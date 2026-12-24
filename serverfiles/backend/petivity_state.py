@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import threading
 import time
@@ -99,6 +100,7 @@ class StateStore:
             "quiet_ir": True,
             "night_vision": "auto",
             "bowl_roi": True,
+            "record_roi": None,
             "last_d2c_ts": 0.0,
             "status": {},
             "status_ts": 0.0,
@@ -136,6 +138,7 @@ class StateStore:
                     d["night_vision"] = nv
                     d["bowl_roi"] = bool(d.get("bowl_roi", True))
                     d["quiet_ir"] = bool(d.get("quiet_ir", True))
+                    d["record_roi"] = self._clean_roi(d.get("record_roi"))
                     self.data = d
         except Exception:  # noqa: BLE001
             self.data = self._defaults()
@@ -197,6 +200,37 @@ class StateStore:
             self.data["bowl_roi"] = bool(enabled)
             self._save_locked()
         return bool(enabled)
+
+    @staticmethod
+    def _clean_roi(roi: Any) -> list[float] | None:
+        """Validate a normalized ROI box; invalid/empty -> None."""
+        if not isinstance(roi, (list, tuple)) or len(roi) != 4:
+            return None
+        try:
+            vals = [float(v) for v in roi]
+        except (TypeError, ValueError):
+            return None
+        if not all(math.isfinite(v) for v in vals):
+            return None
+        if not (0.0 <= vals[0] < vals[2] <= 1.0 and 0.0 <= vals[1] < vals[3] <= 1.0):
+            return None
+        return vals
+
+    def set_record_roi(self, roi: Any) -> list[float]:
+        """Persist a manual bowl ROI box (normalized x0,y0,x1,y1)."""
+        clean = self._clean_roi(roi)
+        if clean is None:
+            raise ValueError("record_roi must be x0,y0,x1,y1 within 0..1")
+        with self._lock:
+            self.data["record_roi"] = clean
+            self._save_locked()
+        return list(clean)
+
+    def clear_record_roi(self) -> None:
+        """Remove the manual ROI override (falls back to RECORD_ROI/default)."""
+        with self._lock:
+            self.data["record_roi"] = None
+            self._save_locked()
 
     def _add_event_locked(self, ts: float, kind: str, title: str, data: dict[str, Any]) -> None:
         ev = {"ts": float(ts), "kind": kind, "title": title, "data": data}

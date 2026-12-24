@@ -336,6 +336,15 @@ class PetivityRecorder:
             self._use_roi = bool(enabled) and self._roi is not None
             return self._use_roi
 
+    def set_roi(self, roi: Any) -> list[float]:
+        """Replace the bowl ROI box (normalized x0,y0,x1,y1)."""
+        parsed = parse_roi(roi)
+        if parsed is None:
+            raise ValueError("roi must be x0,y0,x1,y1 within 0..1")
+        with self._cond:
+            self._roi = parsed
+            return [float(v) for v in parsed]
+
     def roi_status(self) -> dict[str, Any]:
         with self._cond:
             return {

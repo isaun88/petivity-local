@@ -282,6 +282,18 @@ def test_state_store() -> None:
             raise AssertionError("invalid night_vision accepted")
         assert state_mod.StateStore(Path(td), "TESTDEVICE01").snapshot()["night_vision"] == "off"
         assert state_mod.StateStore(Path(td), "TESTDEVICE01").snapshot()["bowl_roi"] is False
+        # manual bowl ROI override persistence + validation
+        assert store2.snapshot().get("record_roi") is None
+        assert store2.set_record_roi([0.2, 0.3, 0.7, 0.9]) == [0.2, 0.3, 0.7, 0.9]
+        assert state_mod.StateStore(Path(td), "TESTDEVICE01").snapshot()["record_roi"] == [0.2, 0.3, 0.7, 0.9]
+        store2.clear_record_roi()
+        assert state_mod.StateStore(Path(td), "TESTDEVICE01").snapshot().get("record_roi") is None
+        try:
+            store2.set_record_roi([0.6, 0.2, 0.5, 1.0])
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("invalid record_roi accepted")
 
 
 def test_ha_payloads_and_discovery() -> None:
@@ -451,6 +463,15 @@ def test_recorder_watch_and_retention() -> None:
         assert rec.roi_status()["detection_mode"] == "default" and rec.status()["bowl_roi_enabled"] is False
         assert rec.set_use_roi(True) is True and rec.status()["detection_mode"] == "bowl_roi"
         assert rec.roi_status()["bowl_roi"] == [0.18, 0.32, 0.62, 1.0]
+        assert rec.set_roi([0.2, 0.3, 0.7, 0.9]) == [0.2, 0.3, 0.7, 0.9]
+        assert rec.roi_status()["bowl_roi"] == [0.2, 0.3, 0.7, 0.9]
+        assert rec.set_roi("0.18,0.32,0.62,1.0") == [0.18, 0.32, 0.62, 1.0]
+        try:
+            rec.set_roi([0.5, 0.5, 0.5, 1.0])
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("invalid ROI accepted")
         # trigger/watch bookkeeping works without loading the detector/thread
         rec._ready = True
         t0 = time.monotonic()
@@ -701,6 +722,10 @@ class FakeMsg:
 
 def test_backend_message_and_http() -> None:
     with tempfile.TemporaryDirectory() as td:
+        # Pre-seed a persisted manual ROI to verify startup loading from state.json.
+        (Path(td) / "state.json").write_text(
+            json.dumps({"record_roi": [0.25, 0.3, 0.65, 0.9]}), encoding="utf-8"
+        )
         cfg = backend.Settings(
             mqtt_host="mosquitto", mqtt_port=1883, mqtt_username="petivity", mqtt_password="secret",
             mqtt_client_id="test", account_id="42", device_mid="TESTDEVICE01",
@@ -863,6 +888,8 @@ def test_backend_message_and_http() -> None:
             assert b'id="themeSelect"' in data and b"Midnight Purple (default)" in data
             assert b'id="chkDebugZone"' in data and b"Show detection zone overlay (debug)" in data
             assert b'id="roiOverlay"' in data and b'id="roiZone"' in data and b"Detection zone" in data
+            assert b'id="btnRoiReset"' in data and b'id="roiValueText"' in data
+            assert b'data-handle="nw"' in data and b'data-handle="se"' in data and b'"/api/roi"' in data
             st, data = request("GET", "/api/state")
             s = json.loads(data); assert st == 200 and s["feeder_online"] is True and s["status"]["Battery"] == 100
             st, data = request("GET", "/healthz")
@@ -950,6 +977,26 @@ def test_backend_message_and_http() -> None:
             assert st == 200 and json.loads(data)["bowl_roi"] is True and app.recorder.roi_status()["detection_mode"] == "bowl_roi"
             st, data = request("POST", "/api/bowl_roi", body=b'{"enabled": "bogus"}', headers={"Content-Type": "application/json"})
             assert st == 400 and json.loads(data)["ok"] is False and app.state.data["bowl_roi"] is True
+            # manual bowl ROI adjust/reset (debug overlay drag); startup loads saved override
+            default_roi = [0.18, 0.32, 0.62, 1.0]
+            assert app.recorder.roi_status()["bowl_roi"] == [0.25, 0.3, 0.65, 0.9]
+            st, data = request("POST", "/api/roi", body=b'{"roi":[0.22,0.30,0.60,0.95]}', headers={"Content-Type": "application/json"})
+            assert st == 200 and json.loads(data)["bowl_roi"] == [0.22, 0.3, 0.6, 0.95]
+            assert app.recorder.roi_status()["bowl_roi"] == [0.22, 0.3, 0.6, 0.95]
+            assert app.state.data["record_roi"] == [0.22, 0.3, 0.6, 0.95]
+            assert app.public_state()["recorder"]["bowl_roi"] == [0.22, 0.3, 0.6, 0.95]
+            st, data = request("POST", "/api/roi", body=b'{"roi":"0.15,0.25,0.55,0.85"}', headers={"Content-Type": "application/json"})
+            assert st == 200 and json.loads(data)["bowl_roi"] == [0.15, 0.25, 0.55, 0.85]
+            st, data = request("POST", "/api/roi", body=b'{"roi":[0.6,0.2,0.5,1.0]}', headers={"Content-Type": "application/json"})
+            assert st == 400 and json.loads(data)["ok"] is False and app.recorder.roi_status()["bowl_roi"] == [0.15, 0.25, 0.55, 0.85]
+            st, data = request("POST", "/api/roi", body=b'{"roi":[0.5,0.5,0.5,1.0]}', headers={"Content-Type": "application/json"})
+            assert st == 400 and json.loads(data)["ok"] is False
+            st, data = request("POST", "/api/roi", body=b'{"roi":"nope"}', headers={"Content-Type": "application/json"})
+            assert st == 400 and json.loads(data)["ok"] is False
+            st, data = request("POST", "/api/roi", body=b'{"roi":[0.2,0.2,0.8,0.8,1.0]}', headers={"Content-Type": "application/json"})
+            assert st == 400 and json.loads(data)["ok"] is False
+            st, data = request("POST", "/api/roi", body=b'{"reset":true}', headers={"Content-Type": "application/json"})
+            assert st == 200 and json.loads(data)["bowl_roi"] == default_roi and app.state.data.get("record_roi") is None
             # notification test endpoint without webhook configured
             st, data = request("POST", "/api/notifications/test", body=b"{}", headers={"Content-Type": "application/json"})
             assert st == 400 and json.loads(data)["ok"] is False

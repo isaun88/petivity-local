@@ -74,7 +74,7 @@ from petivity_proto import (
 )
 from petivity_state import StateStore, decode_jwt_payload
 from petivity_live import LiveVideoManager
-from petivity_record import PetivityRecorder, parse_roi
+from petivity_record import DEFAULT_BOWL_ROI, PetivityRecorder, parse_roi
 from petivity_notify import AlertEngine, DiscordNotifier
 from petivity_auth import AuthManager
 
@@ -1093,6 +1093,21 @@ class RequestHandler(BaseHTTPRequestHandler):
                 on = self.app.action_bowl_roi(enabled)
                 self._reply_json(200, {"ok": True, "bowl_roi": on})
                 return
+            if path == "/api/roi":
+                reset_val = body.get("reset")
+                reset = reset_val is True or (
+                    isinstance(reset_val, str) and reset_val.strip().lower() in ("1", "true", "yes")
+                )
+                if reset:
+                    value = self.app.action_reset_roi()
+                else:
+                    raw_roi = body.get("roi", body.get("value"))
+                    if isinstance(raw_roi, (list, str)):
+                        value = self.app.action_set_roi(raw_roi)
+                    else:
+                        raise ValueError("roi must be [x0,y0,x1,y1] normalized 0..1 (or reset:true)")
+                self._reply_json(200, {"ok": True, "bowl_roi": value})
+                return
             self._reply_json(404, {"ok": False, "error": "unknown API endpoint"})
         except RuntimeError as exc:
             self._reply_json(503, {"ok": False, "error": str(exc)})
@@ -1276,8 +1291,11 @@ class PetivityBackend:
             max_clips=settings.record_max_clips,
             on_finished=self._on_recording_finished,
             use_roi=bool(self.state.data.get("bowl_roi", True)),
-            roi=parse_roi(settings.record_roi),
+            roi=parse_roi(self.state.data.get("record_roi"))
+            or parse_roi(settings.record_roi)
+            or DEFAULT_BOWL_ROI,
         )
+        self.default_record_roi = parse_roi(settings.record_roi) or DEFAULT_BOWL_ROI
         self.notifier = DiscordNotifier(
             alert_webhook=settings.discord_webhook_url,
             recording_webhook=settings.discord_recordings_webhook_url,
@@ -1537,6 +1555,23 @@ class PetivityBackend:
             source,
         )
         self._sync_state()
+        return value
+
+    def action_set_roi(self, roi: Any, source: str = "web") -> list[float]:
+        """Update and persist the recorder's bowl ROI box (normalized 0..1)."""
+        parsed = parse_roi(roi)
+        if parsed is None:
+            raise ValueError("roi must be x0,y0,x1,y1 with 0<=x0<x1<=1 and 0<=y0<y1<=1")
+        value = self.recorder.set_roi(parsed)
+        self.state.set_record_roi(value)
+        LOG.info("bowl ROI updated to %s (%s)", ",".join(f"{v:.3f}" for v in value), source)
+        return value
+
+    def action_reset_roi(self, source: str = "web") -> list[float]:
+        """Reset the bowl ROI box to RECORD_ROI / the built-in default."""
+        value = self.recorder.set_roi(self.default_record_roi)
+        self.state.clear_record_roi()
+        LOG.info("bowl ROI reset to %s (%s)", ",".join(f"{v:.3f}" for v in value), source)
         return value
 
     def action_schedule(self, schedule_obj: Any) -> dict[str, Any]:

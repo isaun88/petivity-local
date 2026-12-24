@@ -57,7 +57,9 @@ and get on-demand native 24 fps live video plus a local web dashboard.
     stops after a no-cat grace period, and splits long visits;
   - **Bowl ROI detection** (default ON, toggleable): only detections whose box
     overlaps the bowl area count toward the cat score; turn it OFF for the
-    default full-frame detection;
+    default full-frame detection. The ROI box is editable by dragging/resizing
+    it in the dashboard debug overlay (saved server-side, reset to
+    `RECORD_ROI`/default);
   - dashcam-style retention: clips older than `RECORD_RETENTION_DAYS` (default
     7) or beyond `RECORD_MAX_CLIPS` (default 100) are removed oldest-first;
   - inline playback in the dashboard Recordings panel and HTTP Range serving.
@@ -347,11 +349,13 @@ YOLOX cat ensemble, and copies H.264 packets into an MP4 while a cat is detected
 With **Bowl ROI detection** ON (default) only detections whose box overlaps the
 bowl ROI by at least 25% of the box area count; the ROI is normalized
 `x0,y0,x1,y1` in `RECORD_ROI` (default `0.18,0.32,0.62,1.0` of the frame).
-Toggle it from the dashboard, the HA switch, or `POST /api/bowl_roi`; OFF
-restores default full-frame detection. It only gates the backend recorder's
-triggers — PIR still wakes the stock camera. Stops after 6 s with no cat; long
-visits split at 300 s; retention removes clips older than 7 days or beyond 100
-clips, oldest first.
+Toggle detection from the dashboard, the HA switch, or `POST /api/bowl_roi`;
+OFF restores default full-frame detection. Edit the ROI box itself by dragging/
+resizing it in the camera debug overlay (`POST /api/roi`, persisted in
+`state.json` `record_roi`; `{"reset":true}` restores `RECORD_ROI`/default). It
+only gates the backend recorder's triggers — PIR still wakes the stock camera.
+Stops after 6 s with no cat; long visits split at 300 s; retention removes clips
+older than 7 days or beyond 100 clips, oldest first.
 
 While a recording is active, the feeder's green camera LED fades in/out
 repeatedly (software PWM via the shim) and returns to its normal steady state
@@ -416,7 +420,12 @@ Open `http://<server-ip>:8099/` for the dashboard:
   **Ember** and **Ocean** — and a debug checkbox **Show detection zone
   overlay** that draws the active detection zone on the Live camera frame:
   the bowl ROI rectangle when Bowl ROI detection is ON, or a dashed full-frame
-  outline when it is OFF. Preferences persist in the browser (`localStorage`).
+  outline when it is OFF. With Bowl ROI detection ON, drag the ROI box to move
+  it and drag a corner handle to resize it (normalized, min 5%); releasing
+  saves automatically (`POST /api/roi`), applies to the recorder immediately
+  and persists in `state.json` (`record_roi`). **Reset ROI to default**
+  restores `RECORD_ROI` / the built-in default. Theme/debug preferences persist
+  in the browser (`localStorage`); the ROI box is stored server-side.
 
 All routes except `/login`, `/favicon.ico`, minimal `/healthz`,
 `/feeder/rtsp/poll` (feeder IPs only) and signed `PUT` upload links require a
@@ -448,6 +457,7 @@ the signed links the backend returns for T=24 requests.
 | POST | `/api/quiet_ir` `{"enabled":true\|false}` | toggle Quiet IR (same setting as the HA switch) |
 | POST | `/api/night_vision` `{"mode":"auto"\|"on"\|"off"}` | set Night vision mode (same setting as the HA select) |
 | POST | `/api/bowl_roi` `{"enabled":true\|false}` | toggle Bowl ROI detection (ON = bowl area, OFF = default full-frame) |
+| POST | `/api/roi` `{"roi":[x0,y0,x1,y1]}` or `{"reset":true}` | update/reset the recorder bowl ROI box (normalized 0..1; persisted in `state.json` `record_roi`; reset falls back to `RECORD_ROI`/default) |
 
 Environment variables (defaults shown): `ENABLE_LIVE_VIDEO=true`,
 `FEEDER_RTSP_URL=rtsp://192.0.2.20:554/live/0`, `LIVE_IDLE_STOP=8`,
@@ -460,7 +470,8 @@ Environment variables (defaults shown): `ENABLE_LIVE_VIDEO=true`,
 `RECORD_PIR_WATCH=30`, `RECORD_DISPENSE_WATCH=90`,
 `RECORD_MIN_CLIP_SECONDS=2`, `RECORD_MAX_CLIP_SECONDS=300`,
 `RECORD_RETENTION_DAYS=7`, `RECORD_MAX_CLIPS=100`,
-`RECORD_ROI=0.18,0.32,0.62,1.0` (normalized bowl ROI `x0,y0,x1,y1`),
+`RECORD_ROI=0.18,0.32,0.62,1.0` (normalized bowl ROI `x0,y0,x1,y1` default/
+fallback; manual debug-overlay edits persist in `state.json` `record_roi`),
 `DISCORD_WEBHOOK_URL=` (empty = disabled), `DISCORD_RECORDINGS_WEBHOOK_URL=`,
 `DISCORD_BATTERY_LOW_PCT=20`, `DISCORD_ALERT_COOLDOWN=300`,
 `DISCORD_MAX_UPLOAD_MB=9`, `AUTH_ENABLED=true`, `AUTH_SESSION_HOURS=168`,

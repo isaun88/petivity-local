@@ -130,6 +130,15 @@
   .roizone { position: absolute; border: 2px solid var(--accent); border-radius: 5px;
     background: var(--accent-soft); box-shadow: 0 0 0 9999px rgba(0,0,0,.46); }
   .roizone.full { border-style: dashed; border-radius: 0; background: transparent; box-shadow: none; }
+  .roioverlay.editable .roizone { pointer-events: auto; cursor: move; touch-action: none; }
+  .roihandle { display: none; position: absolute; width: 15px; height: 15px; padding: 0; border-radius: 50%;
+    background: var(--accent); border: 2px solid #000; box-shadow: 0 0 0 1px var(--accent); touch-action: none; }
+  .roioverlay.editable .roizone:not(.full) .roihandle { display: block; }
+  .roihandle.nw { left: 0; top: 0; transform: translate(-50%, -50%); cursor: nwse-resize; }
+  .roihandle.ne { right: 0; top: 0; transform: translate(50%, -50%); cursor: nesw-resize; }
+  .roihandle.sw { left: 0; bottom: 0; transform: translate(-50%, 50%); cursor: nesw-resize; }
+  .roihandle.se { right: 0; bottom: 0; transform: translate(50%, 50%); cursor: nwse-resize; }
+  body.roi-dragging { user-select: none; -webkit-user-select: none; }
   .roilabel { position: absolute; left: 8px; top: 8px; z-index: 4; max-width: calc(100% - 16px); padding: 3px 8px;
     border-radius: 999px; border: 1px solid var(--accent); background: rgba(0,0,0,.72); color: var(--text);
     font-size: 11px; font-weight: 600; pointer-events: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -197,7 +206,12 @@
           </label>
           <div class="small">
             Draws the active detection zone on the Live camera frame: the bowl ROI box when Bowl ROI detection is ON,
-            or the full frame when it is OFF. Applies immediately.
+            or the full frame when it is OFF. With ROI detection ON, drag the box on the frame to move it and drag a
+            corner to resize; changes save automatically.
+          </div>
+          <div class="row" style="gap:8px">
+            <button class="tiny" id="btnRoiReset" title="Restore the bowl ROI to RECORD_ROI / the built-in default">Reset ROI to default</button>
+            <span class="small" id="roiValueText">ROI: —</span>
           </div>
         </div>
         <div class="small">Display preferences are saved in this browser.</div>
@@ -224,7 +238,12 @@
             <img id="liveImg" alt="Live feeder camera" style="display:none">
             <img id="snapImg" alt="Feeder snapshot" style="display:none">
             <div class="roioverlay" id="roiOverlay" aria-hidden="true" hidden>
-              <div class="roizone" id="roiZone"></div>
+              <div class="roizone" id="roiZone">
+                <span class="roihandle nw" data-handle="nw"></span>
+                <span class="roihandle ne" data-handle="ne"></span>
+                <span class="roihandle sw" data-handle="sw"></span>
+                <span class="roihandle se" data-handle="se"></span>
+              </div>
               <div class="roilabel" id="roiLabel">Detection zone</div>
             </div>
           </div>
@@ -401,6 +420,9 @@
   const lsGet = (key) => { try { return localStorage.getItem(key); } catch (e) { return null; } };
   const lsSet = (key, val) => { try { localStorage.setItem(key, val); } catch (e) { /* ignore */ } };
   let debugZone = lsGet(DEBUG_ZONE_KEY) === "1";
+  const MIN_ROI_SIZE = 0.05;
+  let roiDrag = null;
+  let roiSaving = false;
   function toast(msg, isErr = false) {
     const el = $("toast");
     el.textContent = msg;
@@ -452,17 +474,30 @@
     if (persist) lsSet(THEME_KEY, theme);
   }
 
+  function fmtRoi(r) { return r.map(v => Number(v).toFixed(3)).join(", "); }
+  function roundRoi(r) { return r.map(v => Math.round(v * 1000) / 1000); }
+  function currentRoi() {
+    if (roiDrag) return roiDrag.rect.slice();
+    const rc = (state && state.recorder) || {};
+    const fallback = [0.18, 0.32, 0.62, 1.0];
+    const r = Array.isArray(rc.bowl_roi) && rc.bowl_roi.length === 4 ? rc.bowl_roi.map(Number) : fallback;
+    const valid = r.every(Number.isFinite) && r[0] >= 0 && r[1] >= 0 && r[2] <= 1 && r[3] <= 1 && r[0] < r[2] && r[1] < r[3];
+    return valid ? r : fallback;
+  }
+
   function updateRoiOverlay() {
     const ov = $("roiOverlay");
     if (!ov) return;
-    if (!debugZone) { ov.hidden = true; return; }
-    ov.hidden = false;
-    const rc = (state && state.recorder) || {};
     const roiOn = !state || state.bowl_roi !== false;
-    const fallback = [0.18, 0.32, 0.62, 1.0];
-    let r = Array.isArray(rc.bowl_roi) && rc.bowl_roi.length === 4 ? rc.bowl_roi.map(Number) : fallback;
-    const valid = r.every(Number.isFinite) && r[0] >= 0 && r[1] >= 0 && r[2] <= 1 && r[3] <= 1 && r[0] < r[2] && r[1] < r[3];
-    if (!valid) r = fallback;
+    const r = currentRoi();
+    const val = $("roiValueText");
+    if (val) val.textContent = "ROI: " + fmtRoi(r);
+    const resetBtn = $("btnRoiReset");
+    if (resetBtn) resetBtn.disabled = !state || roiSaving || !!roiDrag;
+    if (!debugZone) { ov.hidden = true; ov.classList.remove("editable"); return; }
+    ov.hidden = false;
+    const editable = !!state && roiOn && !roiSaving;
+    ov.classList.toggle("editable", editable);
     const zone = $("roiZone"), lab = $("roiLabel");
     if (roiOn) {
       zone.className = "roizone";
@@ -470,14 +505,97 @@
       zone.style.top = (r[1] * 100).toFixed(2) + "%";
       zone.style.width = ((r[2] - r[0]) * 100).toFixed(2) + "%";
       zone.style.height = ((r[3] - r[1]) * 100).toFixed(2) + "%";
-      lab.textContent = "Detection zone: bowl ROI";
-      lab.title = "Bowl ROI (normalized x0,y0,x1,y1): " + r.map(v => v.toFixed(2)).join(", ");
+      lab.textContent = "Detection zone: bowl ROI · " + r.map(v => v.toFixed(2)).join(", ");
+      lab.title = (editable ? "Drag to move; drag a corner to resize · " : "") +
+        "Bowl ROI (normalized x0,y0,x1,y1): " + fmtRoi(r);
     } else {
       zone.className = "roizone full";
       zone.style.left = "0%"; zone.style.top = "0%";
       zone.style.width = "100%"; zone.style.height = "100%";
       lab.textContent = "Detection zone: full frame (ROI detection OFF)";
       lab.title = "Bowl ROI detection is OFF — recorder uses default full-frame detection";
+    }
+  }
+
+  function startRoiDrag(e) {
+    if (!(debugZone && state && state.bowl_roi !== false) || roiSaving) return;
+    if (e.button !== undefined && e.button !== 0) return;
+    const zone = $("roiZone");
+    const handle = e.target && e.target.closest ? e.target.closest(".roihandle") : null;
+    if (!handle && !zone.contains(e.target)) return;
+    const base = currentRoi().slice();
+    roiDrag = {
+      pointerId: e.pointerId, mode: handle ? handle.dataset.handle : "move",
+      startX: e.clientX, startY: e.clientY, base, rect: base.slice(),
+    };
+    document.body.classList.add("roi-dragging");
+    try { e.target.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+    e.preventDefault();
+    e.stopPropagation();
+    updateRoiOverlay();
+  }
+
+  function onRoiPointerMove(e) {
+    if (!roiDrag || e.pointerId !== roiDrag.pointerId) return;
+    const fr = $("liveFrame").getBoundingClientRect();
+    if (!fr.width || !fr.height) return;
+    const dx = (e.clientX - roiDrag.startX) / fr.width;
+    const dy = (e.clientY - roiDrag.startY) / fr.height;
+    let [x0, y0, x1, y1] = roiDrag.base;
+    const mode = roiDrag.mode;
+    if (mode === "move") {
+      const w = x1 - x0, h = y1 - y0;
+      x0 = Math.min(Math.max(0, x0 + dx), 1 - w);
+      y0 = Math.min(Math.max(0, y0 + dy), 1 - h);
+      x1 = x0 + w; y1 = y0 + h;
+    } else {
+      if (mode.includes("w")) x0 = Math.min(Math.max(0, x0 + dx), x1 - MIN_ROI_SIZE);
+      if (mode.includes("e")) x1 = Math.max(Math.min(1, x1 + dx), x0 + MIN_ROI_SIZE);
+      if (mode.includes("n")) y0 = Math.min(Math.max(0, y0 + dy), y1 - MIN_ROI_SIZE);
+      if (mode.includes("s")) y1 = Math.max(Math.min(1, y1 + dy), y0 + MIN_ROI_SIZE);
+    }
+    roiDrag.rect = [x0, y0, x1, y1];
+    e.preventDefault();
+    updateRoiOverlay();
+  }
+
+  function onRoiPointerUp(e) {
+    if (!roiDrag || e.pointerId !== roiDrag.pointerId) return;
+    const drag = roiDrag;
+    roiDrag = null;
+    document.body.classList.remove("roi-dragging");
+    const finalRoi = roundRoi(drag.rect);
+    const baseRoi = roundRoi(drag.base);
+    const changed = finalRoi.some((v, i) => Math.abs(v - baseRoi[i]) > 0.0005);
+    if (!changed) { updateRoiOverlay(); return; }
+    saveRoi(finalRoi);
+  }
+
+  async function saveRoi(roi) {
+    const prev = state && state.recorder && Array.isArray(state.recorder.bowl_roi) ? state.recorder.bowl_roi.slice() : null;
+    roiSaving = true;
+    if (state) {
+      state.recorder = state.recorder || {};
+      state.recorder.bowl_roi = roi.slice();
+    }
+    updateRoiOverlay();
+    try {
+      const res = await api("/api/roi", { roi });
+      if (state && res && Array.isArray(res.bowl_roi)) {
+        state.recorder = state.recorder || {};
+        state.recorder.bowl_roi = res.bowl_roi;
+      }
+      toast("Bowl ROI saved: " + fmtRoi(res.bowl_roi || roi));
+    } catch (err) {
+      if (state) {
+        state.recorder = state.recorder || {};
+        state.recorder.bowl_roi = prev || [0.18, 0.32, 0.62, 1.0];
+      }
+      toast("ROI save failed: " + err.message, true);
+    } finally {
+      roiSaving = false;
+      updateRoiOverlay();
+      refresh();
     }
   }
 
@@ -969,6 +1087,25 @@
   });
   $("themeSelect").addEventListener("change", (e) => applyTheme(e.target.value));
   $("chkDebugZone").addEventListener("change", (e) => setDebugZone(e.target.checked));
+  $("roiZone").addEventListener("pointerdown", startRoiDrag);
+  document.addEventListener("pointermove", onRoiPointerMove, { passive: false });
+  document.addEventListener("pointerup", onRoiPointerUp);
+  document.addEventListener("pointercancel", onRoiPointerUp);
+  $("btnRoiReset").addEventListener("click", async () => {
+    if (!state || roiSaving || roiDrag) return;
+    roiSaving = true; updateRoiOverlay();
+    try {
+      const res = await api("/api/roi", { reset: true });
+      if (state.recorder && Array.isArray(res.bowl_roi)) state.recorder.bowl_roi = res.bowl_roi;
+      toast("Bowl ROI reset to default: " + fmtRoi(res.bowl_roi || []));
+      await refresh();
+    } catch (err) {
+      toast("ROI reset failed: " + err.message, true);
+    } finally {
+      roiSaving = false;
+      updateRoiOverlay();
+    }
+  });
 
   // initial
   const sel = $("portion");
