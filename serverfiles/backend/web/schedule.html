@@ -41,6 +41,8 @@
   .day-name { font-weight:600; font-size:13px; }
   .entries { display:flex; flex-direction:column; gap:6px; }
   .entry { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
+  .entry.skipped input[type=time], .entry.skipped select { opacity:.55; }
+  .entry button[data-skip] { min-width:56px; }
   .entry .lbl { color:var(--muted); font-size:10px; width:42px; text-transform:uppercase; letter-spacing:.3px; }
   .entry .spacer { flex:1 1 auto; }
   .empty-day { color:var(--muted); font-size:12px; padding:2px 0; }
@@ -78,6 +80,7 @@
     <div class="hint">
       Saving replaces the <b>whole week</b>; days with no meals stay empty.
       Each meal portion is selectable from 1/8 cup (≈12 g) to 3/4 cup (≈72 g) in 1/8-cup steps.
+      <b>Skip</b> skips that meal once; the skip clears automatically after the scheduled time passes and can be toggled off before then.
       Times are in the feeder timezone above.
     </div>
   </div>
@@ -137,15 +140,56 @@
     if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
     return data;
   }
-  function newDraft(sh) {
-    const sch = (sh && sh.SCH) || {};
+  function effectiveSchedule(st) {
+    st = st || {};
+    const sh = st.shadow || {};
+    const rawSch = sh.SCH || {};
+    const out = {};
+    const seen = {};
+    for (const day of DAYS) out[day] = [];
+    for (const day of DAYS) {
+      const list = Array.isArray(rawSch[day]) ? rawSch[day] : [];
+      for (const e of list) {
+        const t = hhmm(String(e.time || "0000"));
+        const ent = { time: t, num: clampUnits(e.num), skip: false };
+        out[day].push(ent); seen[day + "|" + t] = ent;
+      }
+    }
+    const pending = Array.isArray(st.schedule_pending_restore) ? st.schedule_pending_restore : [];
+    for (const p of pending) {
+      if (!p || !out[p.day]) continue;
+      const t = hhmm(String(p.time || "0000"));
+      const k = p.day + "|" + t;
+      if (!seen[k]) {
+        const ent = { time: t, num: clampUnits(p.num), skip: false };
+        out[p.day].push(ent); seen[k] = ent;
+      }
+    }
+    const skips = Array.isArray(st.schedule_skips) ? st.schedule_skips : [];
+    for (const s of skips) {
+      if (!s || !out[s.day]) continue;
+      const t = hhmm(String(s.time || "0000"));
+      const k = s.day + "|" + t;
+      const ent = seen[k];
+      if (ent) { ent.skip = true; ent.num = clampUnits(s.num); }
+      else {
+        const ent2 = { time: t, num: clampUnits(s.num), skip: true };
+        out[s.day].push(ent2); seen[k] = ent2;
+      }
+    }
+    for (const day of DAYS) out[day].sort((a, b) => a.time.localeCompare(b.time));
+    return { V: sh.V || "1.1.1", TZN: sh.TZN || "", SCH: out };
+  }
+  function scheduleStateKey() {
+    const eff = effectiveSchedule(state);
+    return JSON.stringify({ tz: eff.TZN || "", sch: eff.SCH });
+  }
+  function newDraftFromState() {
+    const sch = effectiveSchedule(state).SCH;
     const d = {};
     for (const day of DAYS) {
       const list = Array.isArray(sch[day]) ? sch[day] : [];
-      d[day] = list.map(e => ({
-        time: hhmm(String(e.time || "0000")),
-        num: clampUnits(e.num)
-      }));
+      d[day] = list.map(e => ({ time: e.time, num: clampUnits(e.num), skip: !!e.skip }));
     }
     return d;
   }
@@ -154,12 +198,13 @@
     container.innerHTML = DAYS.map(day => {
       const entries = draft[day] || [];
       const rows = entries.length ? entries.map((e, i) => `
-        <div class="entry">
+        <div class="entry${e.skip ? " skipped" : ""}">
           <span class="lbl">Time</span>
           <input type="time" data-day="${day}" data-idx="${i}" data-field="time" value="${esc(e.time)}">
           <span class="lbl">Portion</span>
           <select class="portion" data-day="${day}" data-idx="${i}" data-field="num">${portionOptionsHtml(e.num)}</select>
           <span class="spacer"></span>
+          <button class="tiny${e.skip ? " toggle-on" : ""}" data-skip="${day}:${i}" aria-pressed="${e.skip ? "true" : "false"}" title="${e.skip ? "Skipped for the next occurrence - click to undo skip" : "Skip this meal once; auto-clears after its scheduled time passes"}">${e.skip ? "Skipped" : "Skip"}</button>
           <button class="tiny danger" data-remove="${day}:${i}" title="Remove meal">✕</button>
         </div>`).join("") : '<div class="empty-day">No meals scheduled</div>';
       return `<div class="day">
@@ -177,15 +222,19 @@
   }
   function render() {
     if (!state) return;
-    const sh = state.shadow || {};
-    const key = shadowKey(sh);
+    const key = scheduleStateKey();
+    const eff = effectiveSchedule(state);
+    const waiting = awaitingShadowTs !== null && (state.shadow_ts || 0) === awaitingShadowTs;
+    if (!waiting && awaitingShadowTs !== null && !dirty) awaitingShadowTs = null;
     if (!dirty && (loadedKey === null || key !== loadedKey)) {
-      const waiting = awaitingShadowTs !== null && (state.shadow_ts || 0) === awaitingShadowTs;
-      if (!waiting) {
-        draft = newDraft(sh);
+      if (waiting) {
+        // Keep the just-saved draft while waiting for the feeder shadow echo.
+        loadedKey = key;
+      } else {
+        draft = newDraftFromState();
         loadedKey = key;
         awaitingShadowTs = null;
-        $("tz").value = sh.TZN || "";
+        $("tz").value = eff.TZN || "";
         renderEditor();
       }
     }
@@ -221,13 +270,21 @@
   $("scheduleEditor").addEventListener("click", (e) => {
     const addDay = e.target.getAttribute("data-add");
     const rem = e.target.getAttribute("data-remove");
+    const sk = e.target.getAttribute("data-skip");
     if (addDay) {
-      (draft[addDay] = draft[addDay] || []).push({ time: "08:00", num: 1 });
+      (draft[addDay] = draft[addDay] || []).push({ time: "08:00", num: 1, skip: false });
       dirty = true; renderEditor(); setHint();
     } else if (rem) {
       const [day, idx] = rem.split(":");
       (draft[day] || []).splice(Number(idx), 1);
       dirty = true; renderEditor(); setHint();
+    } else if (sk) {
+      const [day, idx] = sk.split(":");
+      const ent = (draft[day] || [])[Number(idx)];
+      if (ent) {
+        ent.skip = !ent.skip;
+        dirty = true; renderEditor(); setHint();
+      }
     }
   });
   $("scheduleEditor").addEventListener("input", onEditorInput);
@@ -236,9 +293,9 @@
   $("btnReloadSched").addEventListener("click", () => {
     dirty = false; awaitingShadowTs = null; loadedKey = null;
     if (state) {
-      draft = newDraft(state.shadow || {});
-      loadedKey = shadowKey(state.shadow || {});
-      $("tz").value = (state.shadow && state.shadow.TZN) || "";
+      draft = newDraftFromState();
+      loadedKey = scheduleStateKey();
+      $("tz").value = effectiveSchedule(state).TZN || "";
       renderEditor();
     }
     setHint();
@@ -252,7 +309,11 @@
     const tz = $("tz").value.trim() || (state.shadow && state.shadow.TZN) || "UTC";
     const sch = {};
     for (const day of DAYS) {
-      sch[day] = (draft[day] || []).map(e => ({ time: toHHMM(e.time), num: clampUnits(e.num) }));
+      sch[day] = (draft[day] || []).map(e => {
+        const ent = { time: toHHMM(e.time), num: clampUnits(e.num) };
+        if (e.skip) ent.skip = true;
+        return ent;
+      });
     }
     const body = { V: (state.shadow && state.shadow.V) || "1.1.1", TZN: tz, SCH: sch };
     $("btnSaveSched").disabled = true;
@@ -261,7 +322,7 @@
       toast("Schedule sent to feeder — waiting for confirmation");
       dirty = false;
       awaitingShadowTs = state.shadow_ts || 0;
-      loadedKey = shadowKey(state.shadow || {});
+      loadedKey = scheduleStateKey();
       setHint();
       setTimeout(refresh, 1500);
     } catch (e) { toast("Schedule save failed: " + e.message, true); }

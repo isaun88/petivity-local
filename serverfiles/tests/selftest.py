@@ -21,7 +21,7 @@ import threading
 import time
 import types
 import urllib.parse
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -176,6 +176,19 @@ def test_schedule() -> None:
         pass
     else:
         raise AssertionError("invalid time was accepted")
+    # one-shot skip expiry: next occurrence of the weekday/time + 60 s
+    mon_0700 = datetime(2026, 12, 21, 7, 0, tzinfo=timezone.utc).timestamp()
+    assert backend.next_skip_expiry("Monday", "0800", "UTC", mon_0700) == datetime(
+        2026, 12, 21, 8, 1, tzinfo=timezone.utc
+    ).timestamp()
+    mon_080030 = datetime(2026, 12, 21, 8, 0, 30, tzinfo=timezone.utc).timestamp()
+    assert backend.next_skip_expiry("Monday", "0800", "UTC", mon_080030) == datetime(
+        2026, 12, 28, 8, 1, tzinfo=timezone.utc
+    ).timestamp()
+    sun_2300 = datetime(2026, 12, 20, 23, 0, tzinfo=timezone.utc).timestamp()
+    assert backend.next_skip_expiry("Sunday", "2330", "UTC", sun_2300) == datetime(
+        2026, 12, 20, 23, 31, tzinfo=timezone.utc
+    ).timestamp()
 
 
 def test_schedule_errors() -> None:
@@ -294,6 +307,16 @@ def test_state_store() -> None:
             pass
         else:
             raise AssertionError("invalid record_roi accepted")
+        # one-shot skipped meal tracking (active skips + pending restores)
+        skips_ok = [{"day": "Monday", "time": "0800", "num": 1, "expires_ts": 1800000000.0}]
+        pending_ok = [{"day": "Tuesday", "time": "1200", "num": 2}]
+        assert store2.set_schedule_tracking(skips_ok, pending_ok) == (skips_ok, pending_ok)
+        snap_sk = state_mod.StateStore(Path(td), "TESTDEVICE01").snapshot()
+        assert snap_sk["schedule_skips"] == skips_ok and snap_sk["schedule_pending_restore"] == pending_ok
+        bad_skips, bad_pending = store2.set_schedule_tracking(
+            [{"day": "Funday", "time": "0800", "num": 1, "expires_ts": 1}], [{"day": "Monday"}]
+        )
+        assert bad_skips == [] and bad_pending == []
 
 
 def test_ha_payloads_and_discovery() -> None:
@@ -890,6 +913,7 @@ def test_backend_message_and_http() -> None:
             assert b'id="roiOverlay"' in data and b'id="roiZone"' in data and b"Detection zone" in data
             assert b'id="btnRoiReset"' in data and b'id="roiValueText"' in data
             assert b'data-handle="nw"' in data and b'data-handle="se"' in data and b'"/api/roi"' in data
+            assert b'data-skip=' in data and b"<b>Skip</b> skips that meal once" in data
             st, data = request("GET", "/api/state")
             s = json.loads(data); assert st == 200 and s["feeder_online"] is True and s["status"]["Battery"] == 100
             st, data = request("GET", "/healthz")
@@ -1022,6 +1046,64 @@ def test_backend_message_and_http() -> None:
             assert len(sent) == 1 and sent[0][0] == "messages/42/15/42_TESTDEVICE01/c2d"
             assert json.loads(sent[0][1])["M"]["SCH"]["Monday"][0] == {"time": "0800", "num": 1}
 
+            # one-shot meal skip: skipped meal omitted from feeder payload, expiry persisted
+            skip_sched = {
+                "V": "1.1.1", "TZN": "UTC",
+                "SCH": {
+                    "Monday": [{"time": "0800", "num": 1, "skip": True}, {"time": "1200", "num": 2}],
+                    "Tuesday": [{"time": "0900", "num": 1}],
+                },
+            }
+            before = len(msgs())
+            st, data = request("POST", "/api/schedule", body=json.dumps(skip_sched).encode(), headers={"Content-Type": "application/json"})
+            assert st == 200 and json.loads(data)["ok"] is True
+            sent = msgs()[before:]
+            assert len(sent) == 1 and sent[0][0] == "messages/42/15/42_TESTDEVICE01/c2d"
+            wire_sch = json.loads(sent[0][1])["M"]["SCH"]
+            assert wire_sch["Monday"] == [{"time": "1200", "num": 2}]
+            assert wire_sch["Tuesday"] == [{"time": "0900", "num": 1}]
+            skips_state = app.state.data["schedule_skips"]
+            assert len(skips_state) == 1 and skips_state[0]["day"] == "Monday" and skips_state[0]["time"] == "0800"
+            assert skips_state[0]["num"] == 1 and skips_state[0]["expires_ts"] > time.time()
+            first_exp = skips_state[0]["expires_ts"]
+            st, data = request("GET", "/api/state")
+            assert json.loads(data)["schedule_skips"][0]["time"] == "0800"
+            # resaving another edit preserves the active skip's expiry
+            skip_sched["SCH"]["Tuesday"][0]["num"] = 2
+            st, data = request("POST", "/api/schedule", body=json.dumps(skip_sched).encode(), headers={"Content-Type": "application/json"})
+            assert st == 200 and app.state.data["schedule_skips"][0]["expires_ts"] == first_exp
+            # revoking skip sends the meal back and clears active skips
+            skip_sched["SCH"]["Monday"][0].pop("skip")
+            before = len(msgs())
+            st, data = request("POST", "/api/schedule", body=json.dumps(skip_sched).encode(), headers={"Content-Type": "application/json"})
+            assert st == 200
+            wire_sch = json.loads(msgs()[before:][0][1])["M"]["SCH"]
+            assert wire_sch["Monday"] == [{"time": "0800", "num": 1}, {"time": "1200", "num": 2}]
+            assert app.state.data["schedule_skips"] == [] and app.state.data["schedule_pending_restore"] == []
+            # re-enable, simulate feeder shadow without the meal, expire once, restore
+            skip_sched["SCH"]["Monday"][0]["skip"] = True
+            st, data = request("POST", "/api/schedule", body=json.dumps(skip_sched).encode(), headers={"Content-Type": "application/json"})
+            assert st == 200
+            exp = app.state.data["schedule_skips"][0]["expires_ts"]
+            echoed = {"M": {"V": "1.1.1", "TZN": "UTC", "SCH": {
+                "Monday": [{"time": "1200", "num": 2}], "Tuesday": [{"time": "0900", "num": 2}]}}}
+            app.state.apply_d2c(15, echoed, time.time())
+            before = len(msgs())
+            app._process_skipped_meals(now=exp + 1)
+            assert app.state.data["schedule_skips"] == []
+            assert len(app.state.data["schedule_pending_restore"]) == 1
+            assert app.state.data["schedule_pending_restore"][0]["day"] == "Monday"
+            sent = msgs()[before:]
+            assert len(sent) == 1 and sent[0][0] == "messages/42/15/42_TESTDEVICE01/c2d"
+            restored = json.loads(sent[0][1])["M"]["SCH"]
+            assert restored["Monday"] == [{"time": "0800", "num": 1}, {"time": "1200", "num": 2}]
+            assert restored["Tuesday"] == [{"time": "0900", "num": 2}]
+            # feeder echo confirms restore -> pending clears, nothing else sent
+            app.state.apply_d2c(15, {"M": {"V": "1.1.1", "TZN": "UTC", "SCH": restored}}, time.time())
+            before = len(msgs())
+            app._process_skipped_meals(now=exp + 2)
+            assert app.state.data["schedule_pending_restore"] == [] and len(msgs()[before:]) == 0
+
             st, data = request("POST", "/api/feed", body=b'{"portion": 3}', headers={"Content-Type": "application/json"})
             assert st == 200 and json.loads(data)["portion"] == 3 and app.state.data["feed_portion"] == 3
             assert json.loads(data)["cups"] == 0.375 and json.loads(data)["grams"] == 36
@@ -1045,6 +1127,7 @@ def test_backend_message_and_http() -> None:
             assert st == 404
             st, data = request("GET", "/schedule")
             assert st == 200 and b"Feeding schedule" in data and b"Save schedule to feeder" in data
+            assert b'data-skip=' in data and b"<b>Skip</b> skips that meal once" in data
 
             # device HTTP upload via link path
             path = urllib.parse.urlsplit(link).path

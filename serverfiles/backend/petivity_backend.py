@@ -24,6 +24,7 @@ import html
 import ipaddress
 import json
 import logging
+import math
 import mimetypes
 import os
 import re
@@ -35,11 +36,12 @@ import time
 import urllib.parse
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import paho.mqtt.client as mqtt
 
@@ -53,6 +55,7 @@ from petivity_ha import (
 )
 from petivity_proto import (
     PORTION_GRAMS_PER_UNIT,
+    SHADOW_VERSION,
     T_OBJECT_INGESTION,
     T_SCHEDULE_SHADOW,
     T_SECURE_REMOTE_FUNC,
@@ -72,7 +75,7 @@ from petivity_proto import (
     wrap_shadow_request,
     wrap_upload_response,
 )
-from petivity_state import StateStore, decode_jwt_payload
+from petivity_state import StateStore, WEEKDAYS, decode_jwt_payload
 from petivity_live import LiveVideoManager
 from petivity_record import DEFAULT_BOWL_ROI, PetivityRecorder, parse_roi
 from petivity_notify import AlertEngine, DiscordNotifier
@@ -82,6 +85,49 @@ LOG = logging.getLogger("petivity-local")
 TOPIC_RE = re.compile(r"^messages/([^/]+)/(\d+)/([^/]+)/(c2d|d2c)$")
 SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 MAX_STATE_KEY_SIZE = 4096
+
+
+def _norm_schedule_time(raw: Any) -> str | None:
+    """Normalize a schedule HHMM value the same way protocol validation does."""
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        raw = f"{raw:04d}"
+    if not isinstance(raw, str):
+        return None
+    t = raw.strip()
+    if len(t) == 3 and t.isdigit():
+        t = "0" + t
+    if len(t) != 4 or not t.isdigit() or t[:2] > "23" or t[2:] > "59":
+        return None
+    return t
+
+
+def next_skip_expiry(day: str, hhmm: str, tz_name: str, now: float) -> float:
+    """Epoch after which a one-shot skipped meal can be restored.
+
+    Finds the next occurrence of ``day`` at ``hhmm`` in the schedule timezone
+    strictly after ``now`` and adds 60 s so the whole scheduled minute has
+    passed before the meal is put back into the feeder schedule.
+    """
+    try:
+        tz = ZoneInfo(tz_name)
+    except Exception:  # noqa: BLE001
+        tz = timezone.utc
+    now_dt = datetime.fromtimestamp(float(now), tz)
+    try:
+        day_index = WEEKDAYS.index(day)
+    except ValueError:
+        day_index = 0
+    hh, mm = int(hhmm[:2]), int(hhmm[2:])
+    cand = None
+    for offset in range(0, 15):
+        d = now_dt.date() + timedelta(days=offset)
+        trial = datetime(d.year, d.month, d.day, hh, mm, tzinfo=tz)
+        if trial > now_dt and (trial.weekday() + 1) % 7 == day_index:
+            cand = trial
+            break
+    if cand is None:
+        cand = now_dt + timedelta(days=7)
+    return cand.timestamp() + 60.0
 
 
 @dataclass
@@ -1245,6 +1291,7 @@ class PetivityBackend:
         self._last_ping = 0.0
         self._last_shadow_req = 0.0
         self._started_at = time.time()
+        self._schedule_lock = threading.Lock()
         self._last_state_pub: dict[str, str] = {}
         self._last_avail_pub: str | None = None
         self.web_dir = Path(__file__).resolve().parent / "web"
@@ -1574,10 +1621,208 @@ class PetivityBackend:
         LOG.info("bowl ROI reset to %s (%s)", ",".join(f"{v:.3f}" for v in value), source)
         return value
 
-    def action_schedule(self, schedule_obj: Any) -> dict[str, Any]:
-        payload = build_schedule_wrapper(self.cfg.account_id, self.cfg.device_mid, self.cfg.device_mk, schedule_obj)
-        self._send_c2d(T_SCHEDULE_SHADOW, payload)
-        return payload
+    def action_schedule(self, schedule_obj: Any, source: str = "web") -> dict[str, Any]:
+        """Apply a full-week schedule update.
+
+        Entries may carry an optional ``skip: true`` flag (UI-only; stripped
+        before sending to the feeder). Skipped meals are removed from the
+        feeder's weekly schedule and tracked in state for one-shot restore
+        after their scheduled time passes.
+        """
+        with self._schedule_lock:
+            payload = build_schedule_wrapper(self.cfg.account_id, self.cfg.device_mid, self.cfg.device_mk, schedule_obj)
+            m = payload.get("M") if isinstance(payload.get("M"), dict) else {}
+            base_sch = m.get("SCH") if isinstance(m.get("SCH"), dict) else {}
+            raw_sch: Any = None
+            if isinstance(schedule_obj, dict):
+                raw_sch = schedule_obj.get("SCH") if "SCH" in schedule_obj else schedule_obj
+            skip_keys: set[tuple[str, str]] = set()
+            if isinstance(raw_sch, dict):
+                for day, entries in raw_sch.items():
+                    if day not in WEEKDAYS or not isinstance(entries, list):
+                        continue
+                    for e in entries:
+                        if isinstance(e, dict) and bool(e.get("skip")):
+                            t = _norm_schedule_time(e.get("time"))
+                            if t:
+                                skip_keys.add((day, t))
+
+            shadow = self.state.data.get("shadow") if isinstance(self.state.data.get("shadow"), dict) else {}
+            tz = str(m.get("TZN") or shadow.get("TZN") or "UTC")
+            prev_tz = str(shadow.get("TZN") or tz)
+            now = time.time()
+            old_skips: dict[tuple[str, str], dict[str, Any]] = {}
+            for s in self.state.data.get("schedule_skips") or []:
+                if isinstance(s, dict) and isinstance(s.get("day"), str) and isinstance(s.get("time"), str):
+                    old_skips[(s["day"], s["time"])] = s
+
+            new_skips: list[dict[str, Any]] = []
+            for day in WEEKDAYS:
+                for e in base_sch.get(day, []):
+                    key = (day, e["time"])
+                    if key not in skip_keys:
+                        continue
+                    expires = 0.0
+                    old = old_skips.get(key)
+                    if old and tz == prev_tz:
+                        try:
+                            old_exp = float(old.get("expires_ts") or 0)
+                        except (TypeError, ValueError):
+                            old_exp = 0.0
+                        if old_exp > now:
+                            expires = old_exp
+                    if expires <= 0:
+                        expires = next_skip_expiry(day, e["time"], tz, now)
+                    new_skips.append(
+                        {"day": day, "time": e["time"], "num": int(e["num"]), "expires_ts": float(expires)}
+                    )
+
+            filtered: dict[str, list[dict[str, Any]]] = {}
+            for day, entries in base_sch.items():
+                filtered[day] = [dict(e) for e in entries if (day, e["time"]) not in skip_keys]
+            feed_body: dict[str, Any] = {"V": m.get("V"), "SCH": filtered}
+            if "TZN" in m:
+                feed_body["TZN"] = m["TZN"]
+            feed_payload = build_schedule_wrapper(
+                self.cfg.account_id, self.cfg.device_mid, self.cfg.device_mk, feed_body
+            )
+            self._send_c2d(T_SCHEDULE_SHADOW, feed_payload)
+            self.state.set_schedule_tracking(new_skips, [])
+            total = sum(len(v) for v in base_sch.values())
+            LOG.info(
+                "schedule sent (%s): %d meal(s), %d skipped active",
+                source, total, len(new_skips),
+            )
+            for s in new_skips:
+                LOG.info(
+                    "  skipped meal: %s %s num=%d clears after %s",
+                    s["day"], s["time"], s["num"],
+                    datetime.fromtimestamp(s["expires_ts"], timezone.utc).isoformat(timespec="seconds"),
+                )
+            return feed_payload
+
+    def _restore_schedule_payload(
+        self,
+        shadow: dict[str, Any],
+        skips: list[dict[str, Any]],
+        pending: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        """Build a T=15 payload that re-adds expired skips (leaving active skips out)."""
+        sh_sch = shadow.get("SCH") if isinstance(shadow.get("SCH"), dict) else {}
+        by_day: dict[str, dict[str, int]] = {day: {} for day in WEEKDAYS}
+        for day in WEEKDAYS:
+            entries = sh_sch.get(day)
+            if not isinstance(entries, list):
+                continue
+            for e in entries:
+                if not isinstance(e, dict):
+                    continue
+                t = _norm_schedule_time(e.get("time"))
+                num = e.get("num")
+                if t is None or isinstance(num, bool) or not isinstance(num, (int, float)):
+                    continue
+                if isinstance(num, float) and (not math.isfinite(num) or int(num) != num):
+                    continue
+                num_i = int(num)
+                if 1 <= num_i <= 6:
+                    by_day[day][t] = num_i
+        for p in pending:
+            day, t, num = p.get("day"), p.get("time"), p.get("num")
+            if day in by_day and isinstance(t, str) and len(t) == 4 and t.isdigit():
+                try:
+                    num_i = int(num)
+                except (TypeError, ValueError):
+                    continue
+                if 1 <= num_i <= 6:
+                    by_day[day][t] = num_i
+        for s in skips:
+            day, t = s.get("day"), s.get("time")
+            if day in by_day and isinstance(t, str):
+                by_day[day].pop(t, None)
+        sch = {day: [{"time": t, "num": by_day[day][t]} for t in sorted(by_day[day])] for day in WEEKDAYS}
+        obj = {
+            "V": shadow.get("V") or SHADOW_VERSION,
+            "TZN": shadow.get("TZN") or "UTC",
+            "SCH": sch,
+        }
+        try:
+            return build_schedule_wrapper(self.cfg.account_id, self.cfg.device_mid, self.cfg.device_mk, obj)
+        except Exception:  # noqa: BLE001
+            LOG.exception("failed to build schedule restore payload")
+            return None
+
+    def _process_skipped_meals(self, now: float | None = None) -> None:
+        """Expire one-shot meal skips and restore them in the feeder schedule."""
+        with self._schedule_lock:
+            now = time.time() if now is None else float(now)
+            data = self.state.snapshot()
+            skips = [dict(s) for s in (data.get("schedule_skips") or []) if isinstance(s, dict)]
+            pending = [dict(p) for p in (data.get("schedule_pending_restore") or []) if isinstance(p, dict)]
+            expired: list[dict[str, Any]] = []
+            remaining: list[dict[str, Any]] = []
+            for s in skips:
+                try:
+                    exp = float(s.get("expires_ts") or 0)
+                except (TypeError, ValueError):
+                    exp = 0.0
+                if exp <= now:
+                    expired.append(s)
+                else:
+                    remaining.append(s)
+            if expired:
+                pmap: dict[tuple[Any, Any], dict[str, Any]] = {}
+                for p in pending:
+                    try:
+                        num_i = int(p.get("num") or 1)
+                    except (TypeError, ValueError):
+                        num_i = 1
+                    pmap[(p.get("day"), p.get("time"))] = {"day": p.get("day"), "time": p.get("time"), "num": num_i}
+                for s in expired:
+                    try:
+                        num_i = int(s.get("num") or 1)
+                    except (TypeError, ValueError):
+                        num_i = 1
+                    pmap[(s.get("day"), s.get("time"))] = {"day": s.get("day"), "time": s.get("time"), "num": num_i}
+                pending = list(pmap.values())
+                self.state.set_schedule_tracking(remaining, pending)
+                skips = remaining
+                LOG.info("schedule skip expired for %d meal(s); restoring schedule", len(expired))
+                for s in expired:
+                    LOG.info("  skip cleared: %s %s", s.get("day"), s.get("time"))
+            if not pending:
+                return
+            shadow = data.get("shadow") if isinstance(data.get("shadow"), dict) else {}
+            sh_sch = shadow.get("SCH") if isinstance(shadow.get("SCH"), dict) else {}
+
+            def present(p: dict[str, Any]) -> bool:
+                entries = sh_sch.get(p.get("day"))
+                if not isinstance(entries, list):
+                    return False
+                for e in entries:
+                    if not isinstance(e, dict):
+                        continue
+                    if str(e.get("time")) == str(p.get("time")):
+                        try:
+                            if int(e.get("num") or 0) == int(p.get("num") or 0):
+                                return True
+                        except (TypeError, ValueError):
+                            continue
+                return False
+
+            if all(present(p) for p in pending):
+                self.state.set_schedule_tracking(skips, [])
+                LOG.info("schedule restore confirmed for %d meal(s)", len(pending))
+                return
+            if not self._connected or not self.is_feeder_online():
+                return
+            restore = self._restore_schedule_payload(shadow, skips, pending)
+            if restore is None:
+                return
+            try:
+                self._send_c2d(T_SCHEDULE_SHADOW, restore)
+                LOG.info("schedule restore sent to feeder (%d pending meal(s))", len(pending))
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("schedule restore send failed: %s", exc)
 
     # ---- incoming message handling
     def _handle_message(self, client, msg) -> None:  # noqa: ANN001
@@ -1755,7 +2000,7 @@ class PetivityBackend:
                 self.action_request_shadow()
             elif cmd == "schedule":
                 obj = json.loads(text)
-                self.action_schedule(obj)
+                self.action_schedule(obj, source="mqtt")
             elif cmd == "quiet_ir":
                 value = text.strip().lower()
                 if value in ("on", "1", "true", "yes", "enable", "enabled"):
@@ -1801,9 +2046,14 @@ class PetivityBackend:
 
     # ---- heartbeat / availability watchdog
     def _heartbeat_loop(self) -> None:
+        try:
+            self._process_skipped_meals()
+        except Exception:  # noqa: BLE001
+            LOG.exception("schedule skip processing failed")
         while not self.stop_event.wait(10):
             try:
                 now = time.time()
+                self._process_skipped_meals(now)
                 self._sync_state()  # refreshes availability when the feeder goes quiet
                 if not self._connected:
                     continue

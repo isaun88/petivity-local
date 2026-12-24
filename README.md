@@ -36,6 +36,10 @@ and get on-demand native 24 fps live video plus a local web dashboard.
     HttpOnly session cookies, CSRF protection, login rate limiting, signed
     feeder upload links, IP-restricted feeder poll, read-only HTTP Basic auth
     for the HA camera);
+  - **one-shot meal skipping** in the schedule editors: toggle **Skip** next to
+    a meal to omit it from the feeder's weekly schedule once; the skip revokes
+    cleanly before then and auto-clears/restores the meal after its scheduled
+    time passes;
   - optional Discord webhook notifications: jam, tipped over, food low/empty,
     AC power loss/restore, low battery, plus finished cat recordings uploaded
     as MP4 (large clips are transcoded to a compact 480p preview).
@@ -329,8 +333,12 @@ aspect_ratio: 75%
 ```
 
 `/schedule` is a compact standalone version of the dashboard editor (7 days +
-timezone, add/remove meals, 1/8–3/4 cup portion selects, save/discard/refresh,
-waits for feeder shadow confirmation). No HA login or custom component needed.
+timezone, add/remove meals, per-meal **Skip** toggle, 1/8-3/4 cup portion
+selects, save/discard/refresh, waits for feeder shadow confirmation). Skip
+omits that meal from the feeder's weekly schedule once (shown as `Skipped` in
+the editor); saving with Skip off revokes it, and after the meal's scheduled
+time passes the backend auto-clears the skip and restores the meal. No HA login
+or custom component needed.
 It uses the same web login: with a valid session cookie for the server it
 loads directly in the iframe; otherwise it shows the sign-in page and returns
 to `/schedule` afterwards. An HTTPS HA dashboard will block an HTTP iframe
@@ -405,6 +413,12 @@ range. Gram values are nominal — the portion mechanism is volumetric, so actua
 mass varies with kibble density (roughly 12 g per 1/8 cup at the published
 reference).
 
+The minimum stock unit is one 1/8-cup copy (≈12 g). A half-size snack of
+1/16 cup (≈6 g) is **not** supported by the stock protocol/firmware: the T=15
+`num` and `DispenseNow` `portion` fields are parsed as integer counts, zero is
+rejected, and the feeder→MCU feed command sends a 16-bit copy count with no
+fractional unit. Offering 1/16 cup would require MCU/firmware changes.
+
 ## HTTP API / dashboard (`petivity-local` on port 8099)
 
 Open `http://<server-ip>:8099/` for the dashboard:
@@ -452,7 +466,7 @@ the signed links the backend returns for T=24 requests.
 | POST | `/api/feed` `{"cups": 0.125..0.75}` or `{"portion": 1..6}` | DispenseNow |
 | POST | `/api/prime` | Priming |
 | POST | `/api/request_shadow` | request schedule shadow |
-| POST | `/api/schedule` `{V,TZN,SCH}` or `SCH` | replace whole-week schedule |
+| POST | `/api/schedule` `{V,TZN,SCH}` or `SCH` | replace whole-week schedule; optional `"skip":true` per entry omits that meal from the feeder payload once (`state.json` `schedule_skips` with `expires_ts` = next occurrence + 60 s in `TZN`); expired skips move to `schedule_pending_restore` and are auto-restored on heartbeat (cleared when the feeder shadow confirms) |
 | POST | `/api/notifications/test` | queue a Discord test notification (400 if disabled) |
 | POST | `/api/quiet_ir` `{"enabled":true\|false}` | toggle Quiet IR (same setting as the HA switch) |
 | POST | `/api/night_vision` `{"mode":"auto"\|"on"\|"off"}` | set Night vision mode (same setting as the HA select) |
@@ -489,11 +503,11 @@ Offline self-test (stdlib + paho-mqtt stubbed): JWT/SRF and schedule/portion
 validation, upload links, state persistence and next-feed logic, HA discovery
 payloads (including the Quiet IR and Bowl ROI switches and Night vision select),
 live demand accounting (MJPEG/native/snapshot), recorder trigger/ROI/retention
-bookkeeping, Discord alert rules + JSON/multipart webhook delivery against a
-local test server, password hashing/sessions/rate limiting/CLI,
-login/logout/CSRF/Basic auth, signed upload links and protected-route behavior,
-and the HTTP API/schedule/recordings/notifications serving. No feeder or
-network required.
+bookkeeping, one-shot meal skip expiry/restore lifecycle, Discord alert rules +
+JSON/multipart webhook delivery against a local test server, password
+hashing/sessions/rate limiting/CLI, login/logout/CSRF/Basic auth, signed upload
+links and protected-route behavior, and the HTTP API/schedule/recordings/
+notifications serving. No feeder or network required.
 
 ## Security and privacy
 

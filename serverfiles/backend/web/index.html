@@ -100,6 +100,8 @@
   .day-name { font-weight: 600; }
   .entries { display: flex; flex-direction: column; gap: 6px; }
   .entry { display: flex; gap: 7px; align-items: center; }
+  .entry.skipped input[type=time], .entry.skipped select { opacity: .55; }
+  .entry button[data-skip] { min-width: 56px; }
   .entry .lbl { color: var(--muted); font-size: 11px; width: 34px; }
   .tiny { padding: 5px 9px; font-size: 12px; }
   .events { display: flex; flex-direction: column; gap: 8px; max-height: 420px; overflow: auto; }
@@ -349,6 +351,7 @@
       <div class="small" style="margin-top:9px">
         Saving replaces the <b>whole week</b>; days left empty will have no meals. Times are in the device timezone shown above.
         Portion sizes are 1/8-cup steps: 1/8 cup (≈12 g) up to 3/4 cup (≈72 g) per meal.
+        <b>Skip</b> skips that meal once; the skip clears automatically after the scheduled time passes and can be toggled off before then.
       </div>
     </div>
   </section>
@@ -653,36 +656,89 @@
     el.innerHTML = `<div class="row">${rows}</div><div class="small" style="margin-top:6px">${esc(fmtTime(state.last_dispense_ts))}</div>`;
   }
 
-  function newDraftFromShadow() {
-    const sch = (state.shadow && state.shadow.SCH) || {};
+  function effectiveSchedule(st) {
+    st = st || {};
+    const sh = st.shadow || {};
+    const rawSch = sh.SCH || {};
+    const out = {};
+    const seen = {};
+    for (const day of DAYS) out[day] = [];
+    for (const day of DAYS) {
+      const list = Array.isArray(rawSch[day]) ? rawSch[day] : [];
+      for (const e of list) {
+        const t = hhmm(String(e.time || "0000"));
+        const ent = { time: t, num: clampUnits(e.num), skip: false };
+        out[day].push(ent); seen[day + "|" + t] = ent;
+      }
+    }
+    // Meals whose skip expired but whose restore is not echoed by the feeder yet.
+    const pending = Array.isArray(st.schedule_pending_restore) ? st.schedule_pending_restore : [];
+    for (const p of pending) {
+      if (!p || !out[p.day]) continue;
+      const t = hhmm(String(p.time || "0000"));
+      const k = p.day + "|" + t;
+      if (!seen[k]) {
+        const ent = { time: t, num: clampUnits(p.num), skip: false };
+        out[p.day].push(ent); seen[k] = ent;
+      }
+    }
+    // Active one-shot skips are hidden from the feeder shadow; merge them back in.
+    const skips = Array.isArray(st.schedule_skips) ? st.schedule_skips : [];
+    for (const s of skips) {
+      if (!s || !out[s.day]) continue;
+      const t = hhmm(String(s.time || "0000"));
+      const k = s.day + "|" + t;
+      const ent = seen[k];
+      if (ent) { ent.skip = true; ent.num = clampUnits(s.num); }
+      else {
+        const ent2 = { time: t, num: clampUnits(s.num), skip: true };
+        out[s.day].push(ent2); seen[k] = ent2;
+      }
+    }
+    for (const day of DAYS) out[day].sort((a, b) => a.time.localeCompare(b.time));
+    return { V: sh.V || "1.1.1", TZN: sh.TZN || "", SCH: out };
+  }
+
+  function scheduleStateKey() {
+    const eff = effectiveSchedule(state);
+    return JSON.stringify({ tz: eff.TZN || "", sch: eff.SCH });
+  }
+
+  function newDraftFromState() {
+    const sch = effectiveSchedule(state).SCH;
     const d = {};
     for (const day of DAYS) {
       const list = Array.isArray(sch[day]) ? sch[day] : [];
-      d[day] = list.map(e => ({ time: hhmm(String(e.time || "0000")), num: clampUnits(e.num) }));
+      d[day] = list.map(e => ({ time: e.time, num: clampUnits(e.num), skip: !!e.skip }));
     }
     return d;
   }
 
   function renderScheduleEditor(force = false) {
-    const sh = state.shadow || {};
-    const key = shadowKey(sh);
+    const sh = (state && state.shadow) || {};
+    const rawKey = shadowKey(sh);
+    const key = scheduleStateKey();
+    const waiting = awaitingShadowFrom !== null && awaitingShadowFrom === rawKey;
+    if (!waiting && awaitingShadowFrom !== null && !dirty) awaitingShadowFrom = null;
     if (!dirty && (force || key !== loadedShadowKey)) {
-      if (awaitingShadowFrom && awaitingShadowFrom === key) {
-        // still waiting for the feeder to confirm the saved schedule
+      if (waiting) {
+        // Keep the just-saved draft while waiting for the feeder's shadow echo.
+        loadedShadowKey = key;
       } else {
-        draft = newDraftFromShadow();
+        draft = newDraftFromState();
         loadedShadowKey = key;
         awaitingShadowFrom = null;
-        $("tz").value = sh.TZN || "";
+        $("tz").value = effectiveSchedule(state).TZN || "";
       }
     }
     const container = $("scheduleEditor");
     container.innerHTML = DAYS.map(day => {
       const entries = draft[day] || [];
       const rows = entries.length ? entries.map((e, i) => `
-        <div class="entry">
+        <div class="entry${e.skip ? " skipped" : ""}">
           <span class="lbl">Time</span><input type="time" data-day="${day}" data-idx="${i}" data-field="time" value="${esc(e.time)}">
           <span class="lbl">Portion</span><select data-day="${day}" data-idx="${i}" data-field="num">${portionOptionsHtml(e.num)}</select>
+          <button class="tiny${e.skip ? " toggle-on" : ""}" data-skip="${day}:${i}" aria-pressed="${e.skip ? "true" : "false"}" title="${e.skip ? "Skipped for the next occurrence - click to undo skip" : "Skip this meal once; auto-clears after its scheduled time passes"}">${e.skip ? "Skipped" : "Skip"}</button>
           <button class="tiny danger" data-remove="${day}:${i}" title="Remove">✕</button>
         </div>`).join("") : '<div class="small">No meals scheduled</div>';
       return `<div class="day">
@@ -691,7 +747,7 @@
         <div class="entries">${rows}</div>
       </div>`;
     }).join("");
-    $("schedHint").textContent = dirty ? "Unsaved changes" : (awaitingShadowFrom ? "Waiting for feeder confirmation…" : "");
+    $("schedHint").textContent = dirty ? "Unsaved changes" : (waiting ? "Waiting for feeder confirmation…" : "");
   }
 
   function renderEvents() {
@@ -965,13 +1021,21 @@
   $("scheduleEditor").addEventListener("click", (e) => {
     const addDay = e.target.getAttribute("data-add");
     const rem = e.target.getAttribute("data-remove");
+    const sk = e.target.getAttribute("data-skip");
     if (addDay) {
-      (draft[addDay] = draft[addDay] || []).push({ time: "08:00", num: 1 });
+      (draft[addDay] = draft[addDay] || []).push({ time: "08:00", num: 1, skip: false });
       dirty = true; renderScheduleEditor(true); $("schedHint").textContent = "Unsaved changes";
     } else if (rem) {
       const [day, idx] = rem.split(":");
       (draft[day] || []).splice(Number(idx), 1);
       dirty = true; renderScheduleEditor(true); $("schedHint").textContent = "Unsaved changes";
+    } else if (sk) {
+      const [day, idx] = sk.split(":");
+      const ent = (draft[day] || [])[Number(idx)];
+      if (ent) {
+        ent.skip = !ent.skip;
+        dirty = true; renderScheduleEditor(true); $("schedHint").textContent = "Unsaved changes";
+      }
     }
   });
   function onScheduleInput(e) {
@@ -992,7 +1056,11 @@
     const tz = $("tz").value.trim() || (state.shadow && state.shadow.TZN) || "UTC";
     const sch = {};
     for (const day of DAYS) {
-      sch[day] = (draft[day] || []).map(e => ({ time: toHHMM(e.time), num: clampUnits(e.num) }));
+      sch[day] = (draft[day] || []).map(e => {
+        const ent = { time: toHHMM(e.time), num: clampUnits(e.num) };
+        if (e.skip) ent.skip = true;
+        return ent;
+      });
     }
     const body = { V: (state.shadow && state.shadow.V) || "1.1.1", TZN: tz, SCH: sch };
     const beforeKey = shadowKey(state.shadow || {});
@@ -1001,7 +1069,7 @@
       await api("/api/schedule", body);
       toast("Schedule sent to feeder — waiting for confirmation");
       dirty = false; awaitingShadowFrom = beforeKey;
-      loadedShadowKey = shadowKey(state.shadow || {});
+      loadedShadowKey = scheduleStateKey();
       renderScheduleEditor(true);
       setTimeout(refresh, 1500);
     } catch (e) { toast("Schedule save failed: " + e.message, true); }

@@ -101,6 +101,8 @@ class StateStore:
             "night_vision": "auto",
             "bowl_roi": True,
             "record_roi": None,
+            "schedule_skips": [],
+            "schedule_pending_restore": [],
             "last_d2c_ts": 0.0,
             "status": {},
             "status_ts": 0.0,
@@ -139,6 +141,10 @@ class StateStore:
                     d["bowl_roi"] = bool(d.get("bowl_roi", True))
                     d["quiet_ir"] = bool(d.get("quiet_ir", True))
                     d["record_roi"] = self._clean_roi(d.get("record_roi"))
+                    d["schedule_skips"] = self._clean_schedule_entries(d.get("schedule_skips"), with_expiry=True)
+                    d["schedule_pending_restore"] = self._clean_schedule_entries(
+                        d.get("schedule_pending_restore"), with_expiry=False
+                    )
                     self.data = d
         except Exception:  # noqa: BLE001
             self.data = self._defaults()
@@ -231,6 +237,56 @@ class StateStore:
         with self._lock:
             self.data["record_roi"] = None
             self._save_locked()
+
+    @staticmethod
+    def _clean_schedule_entries(items: Any, *, with_expiry: bool) -> list[dict[str, Any]]:
+        """Validate one-shot skipped-meal entries (day, HHMM time, num 1..6)."""
+        out: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        if not isinstance(items, list):
+            return out
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            day = it.get("day")
+            t = it.get("time")
+            num = it.get("num")
+            if day not in WEEKDAYS or not isinstance(t, str) or len(t) != 4 or not t.isdigit():
+                continue
+            if t[:2] > "23" or t[2:] > "59":
+                continue
+            if isinstance(num, bool) or not isinstance(num, (int, float)):
+                continue
+            if isinstance(num, float) and (not math.isfinite(num) or int(num) != num):
+                continue
+            num_i = int(num)
+            if not (PORTION_UNITS_MIN <= num_i <= PORTION_UNITS_MAX):
+                continue
+            key = (day, t)
+            if key in seen:
+                continue
+            seen.add(key)
+            entry: dict[str, Any] = {"day": day, "time": t, "num": num_i}
+            if with_expiry:
+                try:
+                    expires = float(it.get("expires_ts"))
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(expires) or expires <= 0:
+                    continue
+                entry["expires_ts"] = expires
+            out.append(entry)
+        return out
+
+    def set_schedule_tracking(self, skips: Any, pending: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Persist active one-shot meal skips and restores awaiting feeder confirmation."""
+        clean_skips = self._clean_schedule_entries(skips, with_expiry=True)
+        clean_pending = self._clean_schedule_entries(pending, with_expiry=False)
+        with self._lock:
+            self.data["schedule_skips"] = clean_skips
+            self.data["schedule_pending_restore"] = clean_pending
+            self._save_locked()
+        return copy.deepcopy(clean_skips), copy.deepcopy(clean_pending)
 
     def _add_event_locked(self, ts: float, kind: str, title: str, data: dict[str, Any]) -> None:
         ev = {"ts": float(ts), "kind": kind, "title": title, "data": data}
