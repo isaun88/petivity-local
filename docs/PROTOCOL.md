@@ -117,9 +117,16 @@ cloud path uses AWS KVS WebRTC:
   tear it down (destroying the VENC channel and releasing the camera).
 - The preload shim (`feeder-tools/libfeeder_ctrl.c`, uClibc ARMv7 hard-float,
   freestanding + `pthread_create` from libc) polls the backend over HTTP
-  (`GET /feeder/rtsp/poll?cur=<0|1>&ret=<last>`; reply `0`/`1`) and calls the
-  two functions; it stops RTSP after 10 failed polls (~20–40 s) if the backend
-  disappears while streaming.
+  (`GET /feeder/rtsp/poll?cur=<0|1>&ret=<last>`; reply
+  `<rtsp> <quiet_ir> <recording> <night_vision>`, e.g. `0 1 0 0`; older shims
+  read only the first integer) and calls the two functions; it stops RTSP after
+  10 failed polls (~20–40 s) if the backend disappears while streaming.
+- The shim also hooks feeder functions in memory (relocated-prologue RWX
+  trampoline, no binary file patch): `FUN_00084498(gpio, value)` (PIE + `0x74498`)
+  for Quiet IR / camera-LED tracking, and `FUN_00039ff0() -> bool` (PIE +
+  `0x29ff0`, 1 = day / 0 = night) for the manual Night vision override applied
+  by the stock camera manager. Encoder profile 0 is patched in RAM at PIE +
+  `0x21f074`.
 - While RTSP is active, the feeder's stock PIR/event monitoring waits for the
   camera; stopping RTSP releases it and normal monitoring resumes.
 - Control flow is entirely feeder → server (HTTP poll on 8099), no extra

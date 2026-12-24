@@ -44,7 +44,7 @@
   button:hover { border-color: var(--accent); }
   button.primary { background: var(--accent2); border-color: var(--accent); color: #fff; font-weight: 600; }
   button.danger:hover { border-color: var(--bad); }
-  button.quiet-on { border-color: var(--good); color: var(--good); }
+  button.toggle-on { border-color: var(--good); color: var(--good); }
   button:disabled { opacity: .5; cursor: default; }
   input, select { background: #10151d; color: var(--text); border: 1px solid var(--border); border-radius: 8px;
     padding: 7px 9px; font: inherit; }
@@ -135,6 +135,19 @@
             <button id="btnLiveStop" disabled>Stop</button>
             <button id="btnSnap">Snapshot</button>
             <button id="btnQuietIr" title="Suppress the camera's IR-cut filter click">Quiet IR: …</button>
+          </div>
+          <div class="row">
+            <label for="nightVision">Night vision</label>
+            <select id="nightVision" title="Auto: follow the light sensor. On: force night/IR mode. Off: force day/color mode.">
+              <option value="auto">Auto</option>
+              <option value="on">On (night / IR)</option>
+              <option value="off">Off (day / color)</option>
+            </select>
+            <button id="btnBowlRoi" title="Detect cats only near the bowl area (off = default full-frame detection)">Bowl ROI detection: …</button>
+          </div>
+          <div class="small">
+            Night vision: Auto follows the light sensor, On forces night/IR mode, Off forces day/color mode.
+            Bowl ROI detection limits recording triggers to the bowl area; Off = default full-frame detection.
           </div>
           <div class="kv"><span>Stream state</span><span id="liveStateText">—</span></div>
           <div class="kv"><span>Viewers / rate</span><span id="liveRateText">—</span></div>
@@ -278,6 +291,8 @@
   let liveImgAttached = false;
   let snapOn = false;
   let quietBusy = false;
+  let nightBusy = false;
+  let roiBusy = false;
   let recListKey = "";
   function toast(msg, isErr = false) {
     const el = $("toast");
@@ -481,12 +496,25 @@
     const qi = !!state.quiet_ir;
     const qiBtn = $("btnQuietIr");
     qiBtn.textContent = "Quiet IR: " + (qi ? "ON" : "OFF");
-    qiBtn.classList.toggle("quiet-on", qi);
+    qiBtn.classList.toggle("toggle-on", qi);
     qiBtn.setAttribute("aria-pressed", qi ? "true" : "false");
     qiBtn.title = qi
       ? "Quiet IR is ON: the camera's IR-cut filter only clicks on a real day/night change. Click to disable (stock clicking)."
       : "Quiet IR is OFF: stock clicking on every camera open/close. Click to enable quiet mode.";
     qiBtn.disabled = quietBusy;
+    const nv = String(state.night_vision || "auto").toLowerCase();
+    const nvSel = $("nightVision");
+    if (document.activeElement !== nvSel) nvSel.value = nv;
+    nvSel.disabled = nightBusy;
+    const roiOn = !!state.bowl_roi;
+    const roiBtn = $("btnBowlRoi");
+    roiBtn.textContent = "Bowl ROI detection: " + (roiOn ? "ON" : "OFF");
+    roiBtn.classList.toggle("toggle-on", roiOn);
+    roiBtn.setAttribute("aria-pressed", roiOn ? "true" : "false");
+    roiBtn.title = roiOn
+      ? "Bowl ROI detection is ON: recordings only trigger for cats overlapping the bowl area. Click for default full-frame detection."
+      : "Bowl ROI detection is OFF (default full-frame detection). Click to detect only cats in the bowl area.";
+    roiBtn.disabled = roiBusy;
     const base = location.origin;
     $("liveUrls").textContent = `MJPEG (HA MJPEG IP Camera / browser): ${base}/api/live/stream.mjpg  ·  snapshot: ${base}/api/live/snapshot.jpg  ·  RTSP (LAN): ${lv.rtsp_url || "rtsp://<FEEDER_IP>:554/live/0"}`;
   }
@@ -722,6 +750,33 @@
       await refresh();
     } catch (e) { toast("Quiet IR change failed: " + e.message, true); }
     finally { quietBusy = false; renderLive(); }
+  });
+  $("nightVision").addEventListener("change", async (e) => {
+    if (!state || nightBusy) return;
+    const mode = e.target.value;
+    nightBusy = true; renderLive();
+    try {
+      const res = await api("/api/night_vision", { mode });
+      state.night_vision = res.night_vision || mode;
+      const label = { auto: "Auto", on: "On (night / IR)", off: "Off (day / color)" }[state.night_vision] || state.night_vision;
+      toast("Night vision: " + label);
+      await refresh();
+    } catch (err) {
+      toast("Night vision change failed: " + err.message, true);
+      e.target.value = String((state && state.night_vision) || "auto");
+    } finally { nightBusy = false; renderLive(); }
+  });
+  $("btnBowlRoi").addEventListener("click", async () => {
+    if (!state || roiBusy) return;
+    const want = !state.bowl_roi;
+    roiBusy = true; renderLive();
+    try {
+      const res = await api("/api/bowl_roi", { enabled: want });
+      state.bowl_roi = !!res.bowl_roi;
+      toast(state.bowl_roi ? "Bowl ROI detection enabled" : "Default full-frame detection enabled");
+      await refresh();
+    } catch (err) { toast("Bowl ROI change failed: " + err.message, true); }
+    finally { roiBusy = false; renderLive(); }
   });
   $("liveImg").addEventListener("error", () => {
     if (!liveOn) return;

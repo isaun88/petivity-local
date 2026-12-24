@@ -97,6 +97,8 @@ class StateStore:
         return {
             "feed_portion": 1,
             "quiet_ir": True,
+            "night_vision": "auto",
+            "bowl_roi": True,
             "last_d2c_ts": 0.0,
             "status": {},
             "status_ts": 0.0,
@@ -128,6 +130,12 @@ class StateStore:
                     fp = d.get("feed_portion")
                     if isinstance(fp, bool) or not isinstance(fp, int) or not (PORTION_UNITS_MIN <= fp <= PORTION_UNITS_MAX):
                         d["feed_portion"] = 1
+                    nv = str(d.get("night_vision") or "auto").strip().lower()
+                    if nv not in ("auto", "on", "off"):
+                        nv = "auto"
+                    d["night_vision"] = nv
+                    d["bowl_roi"] = bool(d.get("bowl_roi", True))
+                    d["quiet_ir"] = bool(d.get("quiet_ir", True))
                     self.data = d
         except Exception:  # noqa: BLE001
             self.data = self._defaults()
@@ -174,6 +182,21 @@ class StateStore:
         with self._lock:
             self.data["quiet_ir"] = bool(enabled)
             self._save_locked()
+
+    def set_night_vision(self, mode: str) -> str:
+        value = str(mode or "").strip().lower()
+        if value not in ("auto", "on", "off"):
+            raise ValueError("night_vision must be auto, on or off")
+        with self._lock:
+            self.data["night_vision"] = value
+            self._save_locked()
+        return value
+
+    def set_bowl_roi(self, enabled: bool) -> bool:
+        with self._lock:
+            self.data["bowl_roi"] = bool(enabled)
+            self._save_locked()
+        return bool(enabled)
 
     def _add_event_locked(self, ts: float, kind: str, title: str, data: dict[str, Any]) -> None:
         ev = {"ts": float(ts), "kind": kind, "title": title, "data": data}

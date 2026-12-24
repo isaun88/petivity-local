@@ -256,8 +256,8 @@ static long append_uint(char *buf, long pos, long cap, long v) {
 /* Returns 1 if response parsed, 0 on error.
  * *want = 0/1 (RTSP demand); *quiet, *rec = -1 when the backend did not send
  * the optional flags (older backend / short answer). */
-static int http_poll(int cur, int ret, int *want, int *quiet, int *rec) {
-    *want = 0; *quiet = -1; *rec = -1;
+static int http_poll(int cur, int ret, int *want, int *quiet, int *rec, int *night) {
+    *want = 0; *quiet = -1; *rec = -1; *night = -1;
     long fd = s_socket(2 /*AF_INET*/, 1 /*SOCK_STREAM*/, 0);
     if (fd < 0) return 0;
     long tv[4] = { 2, 0, 2, 0 }; /* tv_sec, tv_usec for SO_RCVTIMEO (20), SO_SNDTIMEO (21) */
@@ -303,16 +303,17 @@ static int http_poll(int cur, int ret, int *want, int *quiet, int *rec) {
     while (i < total && resp[i] >= '0' && resp[i] <= '9') { first = first * 10 + (resp[i] - '0'); i++; any = 1; }
     if (!any) return 0;
     *want = first ? 1 : 0;
-    int vals[2] = { -1, -1 };
-    for (int k = 0; k < 2; k++) {
+    int vals[3] = { -1, -1, -1 };
+    for (int k = 0; k < 3; k++) {
         while (i < total && (resp[i] == ' ' || resp[i] == '\t')) i++;
         int v = 0, a = 0;
         while (i < total && resp[i] >= '0' && resp[i] <= '9') { v = v * 10 + (resp[i] - '0'); i++; a = 1; }
         if (!a) break;
-        vals[k] = v ? 1 : 0;
+        vals[k] = v;
     }
-    *quiet = vals[0];
-    *rec = vals[1];
+    *quiet = vals[0] < 0 ? -1 : (vals[0] ? 1 : 0);
+    *rec = vals[1] < 0 ? -1 : (vals[1] ? 1 : 0);
+    *night = vals[2]; /* 0 auto, 1 on/night, 2 off/day (kept as-is) */
     return 1;
 }
 
@@ -343,23 +344,29 @@ static void patch_video_profile(u32 base) {
     log_int("video profile 0 bitrate kbps=", (long)rb);
 }
 
-/* ------------------------------------------- GPIO hook (firmware function) */
-/* uClibc-ng does not interpose libc open/write via LD_PRELOAD, so instead we
- * hook the feeder's own GPIO helper FUN_00084498(gpio, value) -> bool
- * (Ghidra 0x84498 -> ELF vaddr 0x74498; every GPIO write in feeder goes
- * through it). Its first two instructions are a non-PC-relative prologue:
- *   push {r4, r11, lr} ; add r11, sp, #8
- * We copy those into a RWX trampoline and replace the entry with an absolute
- * jump to hook_gpio_set(), which tracks the camera LED / IR-cut writes,
- * suppresses redundant IR-cut pulses in quiet mode, and forwards everything
- * else to the original function through the trampoline. */
+/* ------------------------------------------- firmware entry hooks (ARM mode) */
+/* uClibc-ng does not interpose libc functions via LD_PRELOAD, so we hook the
+ * feeder's own functions in memory. For each target we copy its first two
+ * (non-PC-relative) prologue instructions into an RWX trampoline that ends in
+ * an absolute jump back to fn+8, then overwrite the entry with
+ *   ldr pc, [pc, #-4] ; .word hook_fn
+ * Hooks:
+ *  - FUN_00084498(gpio, value) -> bool: every GPIO write in the feeder.
+ *    Tracks the camera LED / IR-cut writes and suppresses redundant IR-cut
+ *    pulses in quiet mode.
+ *  - FUN_00039ff0() -> bool day/night decision (1=day, 0=night): returns the
+ *    manual night-vision override (0 auto, 1 force night/on, 2 force day/off)
+ *    so camera_manager applies it via the stock day/night pipeline. */
 #define GPIO_SET_OFF 0x00074498u
+#define DAY_NIGHT_OFF 0x00029ff0u
 
 static volatile int g_quiet = 1;       /* quiet IR mode (backend flag, default on) */
 static volatile int g_ir_state = -1;   /* IR-cut position: -1 unknown, 0 night, 1 day */
 static volatile int g_led_cmd = 0;     /* feeder's last camera LED (gpio58) value */
 static volatile int g_rec_fade = 0;    /* backend says recording is active */
+static volatile int g_night_mode = 0;  /* night vision: 0 auto, 1 on (night), 2 off (day) */
 static long (*g_gpio_set_orig)(int gpio, int val) = 0;
+static int (*g_day_night_orig)(void) = 0;
 
 static void log_ir_quiet(const char *what, int req) {
     char b[112]; long p = 0;
@@ -403,30 +410,52 @@ static long hook_gpio_set(int gpio, int val) {
     return g_gpio_set_orig(gpio, val);
 }
 
-static int install_gpio_hook(u32 base) {
-    u32 fn = base + GPIO_SET_OFF;
+static void *make_trampoline(u32 resume_at, u32 ins0, u32 ins1) {
     long page = s_mmap2(0, 4096, 7 /*RWX*/, 0x22 /*PRIVATE|ANON*/, -1, 0);
     /* Valid 32-bit user addresses can look negative as signed long; mmap
      * errors are -1..-4095 (i.e. 0xfffff001..0xffffffff unsigned). */
-    if ((unsigned long)page >= 0xfffff000u) {
-        log_str("gpio hook: mmap failed\n");
-        return 0;
-    }
+    if ((unsigned long)page >= 0xfffff000u) return 0;
     volatile u32 *tr = (volatile u32 *)page;
-    tr[0] = 0xE92D4810u; /* push {r4, r11, lr} */
-    tr[1] = 0xE28DB008u; /* add r11, sp, #8 */
+    tr[0] = ins0;
+    tr[1] = ins1;
     tr[2] = 0xE51FF004u; /* ldr pc, [pc, #-4] */
-    tr[3] = fn + 8;      /* -> original body after the relocated prologue */
+    tr[3] = resume_at;   /* -> original body after the relocated prologue */
     s_cacheflush(page, page + 16);
-    g_gpio_set_orig = (long (*)(int, int))page;
+    return (void *)page;
+}
 
+static int patch_entry(u32 fn, void *hook_fn) {
     u32 pg = fn & ~4095u;
-    if (s_mprotect(pg, 4096, 7 /*RWX*/) != 0) { log_str("gpio hook: mprotect failed\n"); return 0; }
+    if (s_mprotect(pg, 4096, 7 /*RWX*/) != 0) return 0;
     volatile u32 *ins = (volatile u32 *)fn;
-    ins[0] = 0xE51FF004u;                /* ldr pc, [pc, #-4] */
-    ins[1] = (u32)(unsigned long)&hook_gpio_set;
+    ins[0] = 0xE51FF004u; /* ldr pc, [pc, #-4] */
+    ins[1] = (u32)(unsigned long)hook_fn;
     s_cacheflush(fn, fn + 8);
     s_mprotect(pg, 4096, 5 /*R|X*/);
+    return 1;
+}
+
+static int install_gpio_hook(u32 base) {
+    u32 fn = base + GPIO_SET_OFF;
+    g_gpio_set_orig = (long (*)(int, int))make_trampoline(fn + 8, 0xE92D4810u /*push {r4,r11,lr}*/, 0xE28DB008u /*add r11,sp,#8*/);
+    if (!g_gpio_set_orig) { log_str("gpio hook: trampoline failed\n"); return 0; }
+    if (!patch_entry(fn, (void *)&hook_gpio_set)) { log_str("gpio hook: mprotect failed\n"); return 0; }
+    return 1;
+}
+
+/* Night vision override: FUN_00039ff0 returns 1 for day, 0 for night. */
+static long hook_day_night(void) {
+    if (g_night_mode == 1) return 0; /* ON -> force night/IR mode */
+    if (g_night_mode == 2) return 1; /* OFF -> force day/color mode */
+    if (!g_day_night_orig) return 1;
+    return g_day_night_orig() ? 1 : 0;
+}
+
+static int install_day_night_hook(u32 base) {
+    u32 fn = base + DAY_NIGHT_OFF;
+    g_day_night_orig = (int (*)(void))make_trampoline(fn + 8, 0xE92D4800u /*push {r11,lr}*/, 0xE28DB004u /*add r11,sp,#4*/);
+    if (!g_day_night_orig) { log_str("day/night hook: trampoline failed\n"); return 0; }
+    if (!patch_entry(fn, (void *)&hook_day_night)) { log_str("day/night hook: mprotect failed\n"); return 0; }
     return 1;
 }
 
@@ -495,6 +524,8 @@ static void *worker(void *arg) {
     log_str("base found\n");
     if (install_gpio_hook(base)) log_str("gpio hook installed\n");
     else log_str("gpio hook FAILED\n");
+    if (install_day_night_hook(base)) log_str("day/night hook installed\n");
+    else log_str("day/night hook FAILED\n");
     patch_video_profile(base);
     log_int("video profile configured kbps=", g_video_kbps);
     sleep_ms(20000); /* give feeder-local time to finish boot initialisation */
@@ -504,8 +535,8 @@ static void *worker(void *arg) {
     long last_ret = 0;
     int fail_logged = 0;
     for (;;) {
-        int want = -1, quiet = -1, rec = -1;
-        if (http_poll(running, (int)last_ret, &want, &quiet, &rec)) {
+        int want = -1, quiet = -1, rec = -1, night = -1;
+        if (http_poll(running, (int)last_ret, &want, &quiet, &rec, &night)) {
             fail_count = 0;
             fail_logged = 0;
             if (quiet >= 0 && (quiet != 0) != (g_quiet != 0)) {
@@ -513,6 +544,10 @@ static void *worker(void *arg) {
                 log_str(g_quiet ? "quiet ir: enabled\n" : "quiet ir: disabled\n");
             }
             if (rec >= 0) g_rec_fade = rec ? 1 : 0;
+            if (night >= 0 && night != g_night_mode) {
+                g_night_mode = night;
+                log_int("night vision mode=", night);
+            }
             if (want == 1 && !running) {
                 long (*rtsp_start)(int, int) = (long (*)(int, int))(base + RTSP_START_OFF);
                 last_ret = rtsp_start(1, 0);

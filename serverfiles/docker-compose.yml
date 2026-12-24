@@ -38,6 +38,8 @@ services:
       AUTH_IDLE_HOURS: ${AUTH_IDLE_HOURS:-24}
       AUTH_SESSION_HOURS: ${AUTH_SESSION_HOURS:-168}
       FEEDER_ALLOWED_IPS: ${FEEDER_ALLOWED_IPS:-}
+      # Optional bowl ROI box for recorder detection (normalized x0,y0,x1,y1).
+      RECORD_ROI: ${RECORD_ROI:-}
       # Optional Discord notifications (empty webhook URL = disabled).
       DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL:-}
       DISCORD_RECORDINGS_WEBHOOK_URL: ${DISCORD_RECORDINGS_WEBHOOK_URL:-}

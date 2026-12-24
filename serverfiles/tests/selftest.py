@@ -270,6 +270,18 @@ def test_state_store() -> None:
         assert store2.snapshot()["quiet_ir"] is False
         assert state_mod.StateStore(Path(td), "TESTDEVICE01").snapshot()["quiet_ir"] is False
         assert store2.status_copy()["Battery"] == 100
+        assert store2.snapshot()["night_vision"] == "auto" and store2.snapshot()["bowl_roi"] is True
+        assert store2.set_night_vision("ON") == "on" and store2.snapshot()["night_vision"] == "on"
+        assert store2.set_night_vision("off") == "off"
+        assert store2.set_bowl_roi(False) is False and store2.snapshot()["bowl_roi"] is False
+        try:
+            store2.set_night_vision("bogus")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("invalid night_vision accepted")
+        assert state_mod.StateStore(Path(td), "TESTDEVICE01").snapshot()["night_vision"] == "off"
+        assert state_mod.StateStore(Path(td), "TESTDEVICE01").snapshot()["bowl_roi"] is False
 
 
 def test_ha_payloads_and_discovery() -> None:
@@ -292,9 +304,14 @@ def test_ha_payloads_and_discovery() -> None:
     assert json.loads(out["shadow"])["V"] == "1.1.1" and json.loads(out["last_dispense"])["Status"] == "Success"
     assert out["feed_portion"] == "0.25" and out["last_status"].endswith("Z")
     assert out["quiet_ir"] == "ON"
+    assert out["night_vision"] == "Auto" and out["bowl_roi"] == "ON"
     assert ha.build_state_payloads({"feed_portion": 6})["feed_portion"] == "0.75"
     assert ha.build_state_payloads({"feed_portion": 99})["feed_portion"] == "0.125"
     assert ha.build_state_payloads({"quiet_ir": False})["quiet_ir"] == "OFF"
+    assert ha.build_state_payloads({"night_vision": "on"})["night_vision"] == "On"
+    assert ha.build_state_payloads({"night_vision": "off"})["night_vision"] == "Off"
+    assert ha.build_state_payloads({"night_vision": "weird"})["night_vision"] == "Auto"
+    assert ha.build_state_payloads({"bowl_roi": False})["bowl_roi"] == "OFF"
 
     cfg = types.SimpleNamespace(device_mid="TESTDEVICE01", ha_discovery_prefix="homeassistant")
     msgs = ha.build_discovery_messages(cfg)
@@ -304,6 +321,8 @@ def test_ha_payloads_and_discovery() -> None:
     assert "homeassistant/number/petivity_testdevice01/feed_portion/config" in topics
     assert "homeassistant/button/petivity_testdevice01/feed_now/config" in topics
     assert "homeassistant/switch/petivity_testdevice01/quiet_ir/config" in topics
+    assert "homeassistant/select/petivity_testdevice01/night_vision/config" in topics
+    assert "homeassistant/switch/petivity_testdevice01/bowl_roi/config" in topics
     for t, c in msgs:
         assert c["device"]["identifiers"] == ["petivity_testdevice01"]
         assert c["availability_topic"] == "petivity/TESTDEVICE01/availability"
@@ -316,6 +335,14 @@ def test_ha_payloads_and_discovery() -> None:
     assert sw_cfg["command_topic"] == "petivity/TESTDEVICE01/cmd/quiet_ir"
     assert sw_cfg["state_topic"] == "petivity/TESTDEVICE01/state/quiet_ir"
     assert sw_cfg["payload_on"] == "ON" and sw_cfg["payload_off"] == "OFF"
+    nv_cfg = dict(msgs)["homeassistant/select/petivity_testdevice01/night_vision/config"]
+    assert nv_cfg["options"] == ["Auto", "On", "Off"]
+    assert nv_cfg["command_topic"] == "petivity/TESTDEVICE01/cmd/night_vision"
+    assert nv_cfg["state_topic"] == "petivity/TESTDEVICE01/state/night_vision"
+    roi_cfg = dict(msgs)["homeassistant/switch/petivity_testdevice01/bowl_roi/config"]
+    assert roi_cfg["command_topic"] == "petivity/TESTDEVICE01/cmd/bowl_roi"
+    assert roi_cfg["state_topic"] == "petivity/TESTDEVICE01/state/bowl_roi"
+    assert roi_cfg["payload_on"] == "ON" and roi_cfg["payload_off"] == "OFF"
 
 
 def test_live_manager_demand() -> None:
@@ -396,6 +423,12 @@ def test_live_manager_cached_snapshot() -> None:
 
 
 def test_recorder_watch_and_retention() -> None:
+    assert record_mod.parse_roi("0.18,0.32,0.62,1.0") == (0.18, 0.32, 0.62, 1.0)
+    assert record_mod.parse_roi((0.1, 0.2, 0.9, 0.95)) == (0.1, 0.2, 0.9, 0.95)
+    assert record_mod.parse_roi("") is None and record_mod.parse_roi(None) is None
+    assert record_mod.parse_roi("0.5,0.5,0.4,1") is None and record_mod.parse_roi("a,b,c,d") is None
+    assert record_mod.parse_roi("0.1,0.2,0.9") is None
+
     class FakeLive:
         rtsp_url = "rtsp://192.0.2.20:554/live/0"
         def __init__(self) -> None:
@@ -411,6 +444,13 @@ def test_recorder_watch_and_retention() -> None:
         d = Path(td)
         live = FakeLive()
         rec = record_mod.PetivityRecorder(live, d, enabled=True, retention_days=7.0, max_clips=100)
+        # bowl ROI detection toggle (default ON; OFF = default full-frame detection)
+        assert rec.roi_status()["bowl_roi_enabled"] is True and rec.roi_status()["detection_mode"] == "bowl_roi"
+        assert rec.status()["bowl_roi_enabled"] is True and rec.status()["detection_mode"] == "bowl_roi"
+        assert rec.set_use_roi(False) is False
+        assert rec.roi_status()["detection_mode"] == "default" and rec.status()["bowl_roi_enabled"] is False
+        assert rec.set_use_roi(True) is True and rec.status()["detection_mode"] == "bowl_roi"
+        assert rec.roi_status()["bowl_roi"] == [0.18, 0.32, 0.62, 1.0]
         # trigger/watch bookkeeping works without loading the detector/thread
         rec._ready = True
         t0 = time.monotonic()
@@ -759,7 +799,7 @@ def test_backend_message_and_http() -> None:
             h = json.loads(data); assert st == 200 and h["ok"] is True and "feeder_online" not in h
             # feeder poll stays reachable without login (from loopback / configured feeder IP)
             st, data, _ = raw_request("GET", "/feeder/rtsp/poll?cur=0&ret=0")
-            assert st == 200 and data == b"0 1 0\n"
+            assert st == 200 and data == b"0 1 0 0\n"
             assert app.feeder_ip_allowed("127.0.0.1") and app.feeder_ip_allowed("192.0.2.20")
             assert not app.feeder_ip_allowed("192.0.2.50")
             # bad login -> 401, no cookies
@@ -815,6 +855,8 @@ def test_backend_message_and_http() -> None:
             st, data = request("GET", "/")
             assert st == 200 and b"Petivity Smart Feeder" in data and b"<script>" in data
             assert b'id="btnQuietIr"' in data and b"Quiet IR: " in data
+            assert b'id="nightVision"' in data and b'id="btnBowlRoi"' in data and b"Bowl ROI detection: " in data
+            assert b'<option value="auto">Auto</option>' in data and b'<option value="on">On (night / IR)</option>' in data
             assert b"is muted by the" not in data
             st, data = request("GET", "/api/state")
             s = json.loads(data); assert st == 200 and s["feeder_online"] is True and s["status"]["Battery"] == 100
@@ -824,27 +866,28 @@ def test_backend_message_and_http() -> None:
             lv = json.loads(data); assert st == 200 and lv["ok"] is True and lv["live"]["enabled"] is True
             assert lv["live"]["state"] == "idle"
             assert lv["live"]["native_url"] == "/api/live/native.ts" and lv["live"]["native_viewers"] == 0
-            # preload shim poll: first integer = RTSP demand, then quiet_ir + recording flags
+            # preload shim poll: first integer = RTSP demand, then quiet_ir,
+            # recording and night-vision flags (0 auto / 1 on-night / 2 off-day)
             st, data = request("GET", "/feeder/rtsp/poll?cur=0&ret=0")
-            assert st == 200 and data == b"0 1 0\n"
+            assert st == 200 and data == b"0 1 0 0\n"
             app.live.register_viewer()
             st, data = request("GET", "/feeder/rtsp/poll?cur=0&ret=0")
-            assert st == 200 and data == b"1 1 0\n"
+            assert st == 200 and data == b"1 1 0 0\n"
             app.live.unregister_viewer()
             with app.live._cond:
                 app.live._demand_until = 0.0
             st, data = request("GET", "/feeder/rtsp/poll?cur=0&ret=0")
-            assert st == 200 and data == b"0 1 0\n"
+            assert st == 200 and data == b"0 1 0 0\n"
             # quiet IR toggle via HA command topic -> state topic + poll flag
             app._handle_message(fake, FakeMsg("petivity/TESTDEVICE01/cmd/quiet_ir", "OFF"))
             assert app.state.data["quiet_ir"] is False
             assert any(t == "petivity/TESTDEVICE01/state/quiet_ir" and p == b"OFF" for t, p, q, r in fake.published)
             st, data = request("GET", "/feeder/rtsp/poll?cur=0&ret=0")
-            assert st == 200 and data == b"0 0 0\n"
+            assert st == 200 and data == b"0 0 0 0\n"
             app._handle_message(fake, FakeMsg("petivity/TESTDEVICE01/cmd/quiet_ir", "ON"))
             assert app.state.data["quiet_ir"] is True
             st, data = request("GET", "/feeder/rtsp/poll?cur=0&ret=0")
-            assert st == 200 and data == b"0 1 0\n"
+            assert st == 200 and data == b"0 1 0 0\n"
             # dashboard Quiet IR button endpoint (same state as the HA switch)
             st, data = request("POST", "/api/quiet_ir", body=b'{"enabled": false}', headers={"Content-Type": "application/json"})
             assert st == 200 and json.loads(data)["quiet_ir"] is False and app.state.data["quiet_ir"] is False
@@ -852,27 +895,63 @@ def test_backend_message_and_http() -> None:
                 t == "petivity/TESTDEVICE01/state/quiet_ir" and p == b"OFF" for t, p, q, r in fake.published
             )
             st, data = request("GET", "/feeder/rtsp/poll?cur=0&ret=0")
-            assert st == 200 and data == b"0 0 0\n"
+            assert st == 200 and data == b"0 0 0 0\n"
             st, data = request("POST", "/api/quiet_ir", body=b'{"enabled": true}', headers={"Content-Type": "application/json"})
             assert st == 200 and json.loads(data)["quiet_ir"] is True and app.state.data["quiet_ir"] is True
             st, data = request("GET", "/feeder/rtsp/poll?cur=0&ret=0")
-            assert st == 200 and data == b"0 1 0\n"
+            assert st == 200 and data == b"0 1 0 0\n"
             st, data = request("POST", "/api/quiet_ir", body=b'{"enabled": "bogus"}', headers={"Content-Type": "application/json"})
             assert st == 400 and json.loads(data)["ok"] is False and app.state.data["quiet_ir"] is True
             # recording flag is forwarded to the shim (camera LED fade)
             with app.recorder._cond:
                 app.recorder._recording = True
             st, data = request("GET", "/feeder/rtsp/poll?cur=0&ret=0")
-            assert st == 200 and data == b"0 1 1\n"
+            assert st == 200 and data == b"0 1 1 0\n"
             with app.recorder._cond:
                 app.recorder._recording = False
             assert app.recorder.recording_now() is False
+            # night vision mode: HA select topic -> state payload + poll flag
+            app._handle_message(fake, FakeMsg("petivity/TESTDEVICE01/cmd/night_vision", "On"))
+            assert app.state.data["night_vision"] == "on"
+            assert any(t == "petivity/TESTDEVICE01/state/night_vision" and p == b"On" for t, p, q, r in fake.published)
+            st, data = request("GET", "/feeder/rtsp/poll?cur=0&ret=0")
+            assert st == 200 and data == b"0 1 0 1\n"
+            app._handle_message(fake, FakeMsg("petivity/TESTDEVICE01/cmd/night_vision", "Off"))
+            assert app.state.data["night_vision"] == "off"
+            st, data = request("GET", "/feeder/rtsp/poll?cur=0&ret=0")
+            assert st == 200 and data == b"0 1 0 2\n"
+            app._handle_message(fake, FakeMsg("petivity/TESTDEVICE01/cmd/night_vision", "bogus"))
+            assert app.state.data["night_vision"] == "off"
+            app._handle_message(fake, FakeMsg("petivity/TESTDEVICE01/cmd/night_vision", "Auto"))
+            assert app.state.data["night_vision"] == "auto"
+            st, data = request("GET", "/feeder/rtsp/poll?cur=0&ret=0")
+            assert st == 200 and data == b"0 1 0 0\n"
+            # dashboard night vision API
+            st, data = request("POST", "/api/night_vision", body=b'{"mode":"ON"}', headers={"Content-Type": "application/json"})
+            assert st == 200 and json.loads(data)["night_vision"] == "on" and app.state.data["night_vision"] == "on"
+            assert any(t == "petivity/TESTDEVICE01/state/night_vision" and p == b"On" for t, p, q, r in fake.published)
+            st, data = request("POST", "/api/night_vision", body=b'{"mode":"auto"}', headers={"Content-Type": "application/json"})
+            assert st == 200 and json.loads(data)["night_vision"] == "auto"
+            st, data = request("POST", "/api/night_vision", body=b'{"mode":"night"}', headers={"Content-Type": "application/json"})
+            assert st == 400 and json.loads(data)["ok"] is False and app.state.data["night_vision"] == "auto"
+            # bowl ROI detection toggle (ON = bowl area; OFF = default full-frame)
+            assert app.state.data["bowl_roi"] is True and app.recorder.roi_status()["bowl_roi_enabled"] is True
+            assert app.recorder.roi_status()["detection_mode"] == "bowl_roi"
+            app._handle_message(fake, FakeMsg("petivity/TESTDEVICE01/cmd/bowl_roi", "OFF"))
+            assert app.state.data["bowl_roi"] is False and app.recorder.roi_status()["bowl_roi_enabled"] is False
+            assert app.recorder.roi_status()["detection_mode"] == "default"
+            assert any(t == "petivity/TESTDEVICE01/state/bowl_roi" and p == b"OFF" for t, p, q, r in fake.published)
+            st, data = request("POST", "/api/bowl_roi", body=b'{"enabled": true}', headers={"Content-Type": "application/json"})
+            assert st == 200 and json.loads(data)["bowl_roi"] is True and app.recorder.roi_status()["detection_mode"] == "bowl_roi"
+            st, data = request("POST", "/api/bowl_roi", body=b'{"enabled": "bogus"}', headers={"Content-Type": "application/json"})
+            assert st == 400 and json.loads(data)["ok"] is False and app.state.data["bowl_roi"] is True
             # notification test endpoint without webhook configured
             st, data = request("POST", "/api/notifications/test", body=b"{}", headers={"Content-Type": "application/json"})
             assert st == 400 and json.loads(data)["ok"] is False
             st, data = request("GET", "/api/state")
             s = json.loads(data)
-            assert s["quiet_ir"] is True and s["notifications"]["enabled"] is False
+            assert s["quiet_ir"] is True and s["night_vision"] == "auto" and s["bowl_roi"] is True
+            assert s["notifications"]["enabled"] is False
 
             # web API -> c2d commands
             before = len(msgs())

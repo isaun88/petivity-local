@@ -316,7 +316,7 @@ def make_upload_link(
 
     The feeder extracts the object type from the *second-to-last* path segment
     (parent directory of the filename), exactly like the S3 link shape
-    /36/d2c/<MID>/<Image|LoadCell>/<filename>. Keep that shape.
+    /<account_id>/d2c/<MID>/<Image|LoadCell>/<filename>. Keep that shape.
 
     With ``token_secret`` the link gets an unguessable HMAC path prefix
     (/u/<token>/...) so the upload endpoint can stay protected while the feeder

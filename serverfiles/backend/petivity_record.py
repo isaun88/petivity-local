@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -32,6 +33,34 @@ LOG = logging.getLogger("petivity-local.recorder")
 # COCO class index used by YOLOX (80-class COCO ordering).
 _COCO_CAT_INDEX = 15
 _DEFAULT_MODELS = "/data/models/yolox_nano.onnx@416,/data/models/yolox_tiny.onnx@416,/data/models/yolox_s.onnx@640"
+# Bowl area inside the 1280x720 camera frame (normalized x0,y0,x1,y1) and the
+# minimum fraction of a cat detection box that must overlap it for a hit.
+# Tuned on real clips: cat eating at the bowl (box ~0.30-0.53, 0.0-0.65) passes;
+# a cat sitting further right (0.68-0.85) is ignored.
+DEFAULT_BOWL_ROI = (0.18, 0.32, 0.62, 1.0)
+_ROI_MIN_OVERLAP = 0.25
+
+
+def parse_roi(spec: Any) -> tuple[float, float, float, float] | None:
+    """Parse a normalized ROI 'x0,y0,x1,y1' (0..1). Invalid/empty -> None."""
+    if isinstance(spec, (tuple, list)) and len(spec) == 4:
+        raw = list(spec)
+    elif isinstance(spec, str) and spec.strip():
+        parts = [p.strip() for p in spec.split(",")]
+        if len(parts) != 4:
+            return None
+        raw = parts
+    else:
+        return None
+    try:
+        x0, y0, x1, y1 = (float(v) for v in raw)
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in (x0, y0, x1, y1)):
+        return None
+    if not (0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0):
+        return None
+    return (x0, y0, x1, y1)
 
 
 class CatDetector:
@@ -44,6 +73,7 @@ class CatDetector:
         self.models: list[dict[str, Any]] = []
         self._np = None
         self._cv2 = None
+        self._grid_cache: dict[int, tuple[Any, Any, Any]] = {}
         errors: list[str] = []
 
         try:
@@ -108,25 +138,88 @@ class CatDetector:
         )
         return padded.transpose(2, 0, 1)[None].astype(np.float32)
 
-    def score(self, bgr: Any) -> float:
-        """Return the highest 'cat' score (0..1) across the model ensemble."""
+    def _grid_arrays(self, size: int) -> tuple[Any, Any, Any]:
+        """Cached YOLOX anchor grids (x, y, stride) for an ONNX input size."""
+        cached = self._grid_cache.get(size)
+        if cached is not None:
+            return cached
+        np = self._np
+        xs: list[Any] = []
+        ys: list[Any] = []
+        strides: list[Any] = []
+        for s in (8, 16, 32):
+            hs = size // s
+            yv, xv = np.meshgrid(
+                np.arange(hs, dtype=np.float32), np.arange(hs, dtype=np.float32), indexing="ij"
+            )
+            xs.append(xv.reshape(-1))
+            ys.append(yv.reshape(-1))
+            strides.append(np.full(hs * hs, float(s), dtype=np.float32))
+        out = (np.concatenate(xs), np.concatenate(ys), np.concatenate(strides)[:, None])
+        self._grid_cache[size] = out
+        return out
+
+    def _decode_boxes(self, arr: Any, size: int, w: int, h: int) -> tuple[Any, Any, Any, Any]:
+        """Decode raw YOLOX output rows to normalized x0,y0,x1,y1 (clipped 0..1)."""
+        np = self._np
+        gx, gy, stride = self._grid_arrays(size)
+        if gx.shape[0] != arr.shape[0]:
+            raise ValueError(f"model anchors {arr.shape[0]} != grid {gx.shape[0]}")
+        ratio = min(size / float(w), size / float(h))
+        cx = (arr[:, 0] + gx) * stride[:, 0]
+        cy = (arr[:, 1] + gy) * stride[:, 0]
+        bw = np.exp(np.clip(arr[:, 2], -12.0, 12.0)) * stride[:, 0]
+        bh = np.exp(np.clip(arr[:, 3], -12.0, 12.0)) * stride[:, 0]
+        sx = max(1e-6, ratio * float(w))
+        sy = max(1e-6, ratio * float(h))
+        x0 = np.clip((cx - bw * 0.5) / sx, 0.0, 1.0)
+        x1 = np.clip((cx + bw * 0.5) / sx, 0.0, 1.0)
+        y0 = np.clip((cy - bh * 0.5) / sy, 0.0, 1.0)
+        y1 = np.clip((cy + bh * 0.5) / sy, 0.0, 1.0)
+        return x0, y0, x1, y1
+
+    def score(self, bgr: Any, roi: tuple[float, float, float, float] | None = None) -> float:
+        """Return the highest 'cat' score (0..1) across the model ensemble.
+
+        With ``roi`` (normalized x0,y0,x1,y1) only detections whose box overlaps
+        that area count (bowl-area detection); without it the full frame is used.
+        """
         if not self.ready:
             return 0.0
         best = 0.0
+        h, w = bgr.shape[:2]
+        use_roi = parse_roi(roi) is not None
+        rx0 = ry0 = rx1 = ry1 = 0.0
+        if use_roi:
+            rx0, ry0, rx1, ry1 = parse_roi(roi)  # type: ignore[misc]
         for m in self.models:
             try:
-                blob = self._blob(bgr, int(m["size"]))
+                size = int(m["size"])
+                blob = self._blob(bgr, size)
                 m["net"].setInput(blob)
                 out = m["net"].forward()
                 arr = out[0] if out.ndim == 3 else out
                 # YOLOX raw output: [cx, cy, w, h, objectness, cls0..cls79]
                 cat_scores = arr[:, 4] * arr[:, 5 + _COCO_CAT_INDEX]
-                if cat_scores.size:
+                if not cat_scores.size:
+                    continue
+                if use_roi:
+                    np = self._np
+                    x0, y0, x1, y1 = self._decode_boxes(arr, size, int(w), int(h))
+                    ix0 = np.maximum(x0, rx0)
+                    iy0 = np.maximum(y0, ry0)
+                    ix1 = np.minimum(x1, rx1)
+                    iy1 = np.minimum(y1, ry1)
+                    inter = np.maximum(0.0, ix1 - ix0) * np.maximum(0.0, iy1 - iy0)
+                    area = np.maximum((x1 - x0) * (y1 - y0), 1e-9)
+                    eligible = cat_scores[(inter / area) >= _ROI_MIN_OVERLAP]
+                    s = float(eligible.max()) if eligible.size else 0.0
+                else:
                     s = float(cat_scores.max())
-                    if s > best:
-                        best = s
-                    if best >= self.confidence:
-                        break
+                if s > best:
+                    best = s
+                if best >= self.confidence:
+                    break
             except Exception:  # noqa: BLE001
                 continue
         return max(0.0, min(1.0, best))
@@ -152,11 +245,15 @@ class PetivityRecorder:
         max_clips: int = 100,
         rtsp_open_timeout: float = 4.0,
         on_finished: Callable[[dict[str, Any]], None] | None = None,
+        use_roi: bool = True,
+        roi: tuple[float, float, float, float] | None = DEFAULT_BOWL_ROI,
     ) -> None:
         self.live = live
         self.recordings_dir = Path(recordings_dir)
         self.enabled = bool(enabled)
         self.model_specs = model_specs or _DEFAULT_MODELS
+        self._roi: tuple[float, float, float, float] | None = parse_roi(roi)
+        self._use_roi = bool(use_roi) and self._roi is not None
         self.confidence = max(0.001, min(0.95, float(confidence)))
         self.detect_fps = max(0.25, min(10.0, float(detect_fps)))
         self.stop_grace = max(0.5, float(stop_grace))
@@ -231,6 +328,21 @@ class PetivityRecorder:
         t = self._thread
         if t is not None:
             t.join(timeout=8.0)
+
+    # ------------------------------------------------------------------ bowl ROI
+    def set_use_roi(self, enabled: bool) -> bool:
+        """Enable/disable bowl-area detection gating (off = default full-frame)."""
+        with self._cond:
+            self._use_roi = bool(enabled) and self._roi is not None
+            return self._use_roi
+
+    def roi_status(self) -> dict[str, Any]:
+        with self._cond:
+            return {
+                "bowl_roi_enabled": bool(self._use_roi),
+                "detection_mode": "bowl_roi" if self._use_roi else "default",
+                "bowl_roi": list(self._roi) if self._roi is not None else None,
+            }
 
     # ------------------------------------------------------------------ triggers
     def notify(self, reason: str, window: float | None = None) -> None:
@@ -334,6 +446,9 @@ class PetivityRecorder:
                 "ready": self._ready,
                 "state": state,
                 "recording": rec,
+                "bowl_roi_enabled": bool(self._use_roi),
+                "detection_mode": "bowl_roi" if self._use_roi else "default",
+                "bowl_roi": list(self._roi) if self._roi is not None else None,
                 "recording_elapsed": rec_elapsed,
                 "current_file": self._rec_filename if rec else None,
                 "watch_remaining": round(watch_left, 1),
@@ -646,7 +761,11 @@ class PetivityRecorder:
                     if frames and now >= next_detect and self._detector is not None:
                         next_detect = now + detect_interval
                         try:
-                            score = self._detector.score(frames[-1].to_ndarray(format="bgr24"))
+                            with self._cond:
+                                roi = self._roi if self._use_roi else None
+                            score = self._detector.score(
+                                frames[-1].to_ndarray(format="bgr24"), roi=roi
+                            )
                         except Exception as exc:  # noqa: BLE001
                             score = 0.0
                             self._set_error(f"cat detection failed: {exc}")

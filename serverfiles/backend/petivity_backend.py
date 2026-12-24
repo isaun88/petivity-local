@@ -74,7 +74,7 @@ from petivity_proto import (
 )
 from petivity_state import StateStore, decode_jwt_payload
 from petivity_live import LiveVideoManager
-from petivity_record import PetivityRecorder
+from petivity_record import PetivityRecorder, parse_roi
 from petivity_notify import AlertEngine, DiscordNotifier
 from petivity_auth import AuthManager
 
@@ -128,6 +128,7 @@ class Settings:
     record_max_clip_seconds: float = 300.0
     record_retention_days: float = 7.0
     record_max_clips: int = 100
+    record_roi: str = "0.18,0.32,0.62,1.0"
     discord_webhook_url: str = ""
     discord_recordings_webhook_url: str = ""
     discord_battery_low_pct: int = 20
@@ -192,6 +193,7 @@ class Settings:
             record_max_clip_seconds=float(os.environ.get("RECORD_MAX_CLIP_SECONDS", "300")),
             record_retention_days=float(os.environ.get("RECORD_RETENTION_DAYS", "7")),
             record_max_clips=int(os.environ.get("RECORD_MAX_CLIPS", "100")),
+            record_roi=os.environ.get("RECORD_ROI") or "0.18,0.32,0.62,1.0",
             discord_webhook_url=os.environ.get("DISCORD_WEBHOOK_URL", "").strip(),
             discord_recordings_webhook_url=os.environ.get("DISCORD_RECORDINGS_WEBHOOK_URL", "").strip(),
             discord_battery_low_pct=int(os.environ.get("DISCORD_BATTERY_LOW_PCT", "20")),
@@ -722,9 +724,13 @@ class RequestHandler(BaseHTTPRequestHandler):
         want = self.app.live.shim_poll(cur, ret)
         quiet = 1 if bool(self.app.state.data.get("quiet_ir", True)) else 0
         rec = 1 if self.app.recorder.recording_now() else 0
+        night = {"auto": 0, "on": 1, "off": 2}.get(
+            str(self.app.state.data.get("night_vision") or "auto").strip().lower(), 0
+        )
         # First integer is the RTSP demand (old shim reads only the first char);
-        # optional flags drive quiet IR-cut + camera-LED fade in the shim.
-        self._reply(200, f"{want} {quiet} {rec}\n".encode("ascii"), "text/plain; charset=utf-8")
+        # optional flags drive quiet IR-cut, camera-LED fade and night-vision
+        # override in the shim (0 auto / 1 on-night / 2 off-day).
+        self._reply(200, f"{want} {quiet} {rec} {night}\n".encode("ascii"), "text/plain; charset=utf-8")
 
     def _serve_live_snapshot(self, parsed: urllib.parse.SplitResult) -> None:
         live = self.app.live
@@ -1070,6 +1076,23 @@ class RequestHandler(BaseHTTPRequestHandler):
                 quiet = self.app.action_quiet_ir(enabled)
                 self._reply_json(200, {"ok": True, "quiet_ir": quiet})
                 return
+            if path == "/api/night_vision":
+                mode = self.app.action_night_vision(str(body.get("mode", "")), source="web")
+                self._reply_json(200, {"ok": True, "night_vision": mode})
+                return
+            if path == "/api/bowl_roi":
+                raw_val = body.get("enabled", body.get("value"))
+                if isinstance(raw_val, bool):
+                    enabled = raw_val
+                elif isinstance(raw_val, str) and raw_val.strip().lower() in ("on", "1", "true", "yes", "enable", "enabled", "bowl", "bowl_roi"):
+                    enabled = True
+                elif isinstance(raw_val, str) and raw_val.strip().lower() in ("off", "0", "false", "no", "disable", "disabled", "default"):
+                    enabled = False
+                else:
+                    raise ValueError("enabled must be true/false (or ON/OFF)")
+                on = self.app.action_bowl_roi(enabled)
+                self._reply_json(200, {"ok": True, "bowl_roi": on})
+                return
             self._reply_json(404, {"ok": False, "error": "unknown API endpoint"})
         except RuntimeError as exc:
             self._reply_json(503, {"ok": False, "error": str(exc)})
@@ -1252,6 +1275,8 @@ class PetivityBackend:
             retention_days=settings.record_retention_days,
             max_clips=settings.record_max_clips,
             on_finished=self._on_recording_finished,
+            use_roi=bool(self.state.data.get("bowl_roi", True)),
+            roi=parse_roi(settings.record_roi),
         )
         self.notifier = DiscordNotifier(
             alert_webhook=settings.discord_webhook_url,
@@ -1368,6 +1393,10 @@ class PetivityBackend:
         snap["recorder"] = self.recorder.status()
         snap["recordings"] = self.recorder.list_recordings(limit=60)
         snap["quiet_ir"] = bool(snap.get("quiet_ir", True))
+        snap["night_vision"] = str(snap.get("night_vision") or "auto").strip().lower()
+        if snap["night_vision"] not in ("auto", "on", "off"):
+            snap["night_vision"] = "auto"
+        snap["bowl_roi"] = bool(snap.get("bowl_roi", True))
         snap["notifications"] = self.notifier.status()
         return snap
 
@@ -1488,6 +1517,25 @@ class PetivityBackend:
         value = bool(enabled)
         self.state.set_quiet_ir(value)
         LOG.info("quiet IR mode %s (%s)", "enabled" if value else "disabled", source)
+        self._sync_state()
+        return value
+
+    def action_night_vision(self, mode: str, source: str = "web") -> str:
+        """Persist the night-vision override: auto / on (night) / off (day)."""
+        value = self.state.set_night_vision(mode)
+        LOG.info("night vision mode %s (%s)", value, source)
+        self._sync_state()
+        return value
+
+    def action_bowl_roi(self, enabled: bool, source: str = "web") -> bool:
+        """Persist bowl-ROI detection gating (off = default full-frame detection)."""
+        value = self.state.set_bowl_roi(bool(enabled))
+        self.recorder.set_use_roi(value)
+        LOG.info(
+            "bowl ROI detection %s (%s)",
+            "enabled" if value else "disabled (default full-frame detection)",
+            source,
+        )
         self._sync_state()
         return value
 
@@ -1681,6 +1729,22 @@ class PetivityBackend:
                     self.action_quiet_ir(False, source="mqtt")
                 else:
                     LOG.warning("rejected quiet_ir=%r", text[:40])
+                    return
+            elif cmd == "night_vision":
+                value = text.strip().lower()
+                if value in ("auto", "on", "off"):
+                    self.action_night_vision(value, source="mqtt")
+                else:
+                    LOG.warning("rejected night_vision=%r", text[:40])
+                    return
+            elif cmd == "bowl_roi":
+                value = text.strip().lower()
+                if value in ("on", "1", "true", "yes", "enable", "enabled"):
+                    self.action_bowl_roi(True, source="mqtt")
+                elif value in ("off", "0", "false", "no", "disable", "disabled"):
+                    self.action_bowl_roi(False, source="mqtt")
+                else:
+                    LOG.warning("rejected bowl_roi=%r", text[:40])
                     return
             elif cmd == "ping":
                 self.action_ping()

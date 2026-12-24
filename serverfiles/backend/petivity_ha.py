@@ -87,6 +87,9 @@ def build_state_payloads(data: dict[str, Any]) -> dict[str, str]:
     if last_status:
         out["last_status"] = last_status
     out["quiet_ir"] = "ON" if bool(data.get("quiet_ir", True)) else "OFF"
+    night_mode = str(data.get("night_vision") or "auto").strip().lower()
+    out["night_vision"] = {"auto": "Auto", "on": "On", "off": "Off"}.get(night_mode, "Auto")
+    out["bowl_roi"] = "ON" if bool(data.get("bowl_roi", True)) else "OFF"
 
     shadow = data.get("shadow")
     if isinstance(shadow, dict) and shadow:
@@ -238,6 +241,31 @@ def build_discovery_messages(cfg: Any) -> list[tuple[str, dict[str, Any]]]:
             "state_on": "ON",
             "state_off": "OFF",
             "icon": "mdi:volume-off",
+        },
+    )
+    add(
+        "select",
+        "night_vision",
+        {
+            "name": "Night vision mode",
+            "state_topic": state_topic(mid, "night_vision"),
+            "command_topic": cmd_topic(mid, "night_vision"),
+            "options": ["Auto", "On", "Off"],
+            "icon": "mdi:weather-night",
+        },
+    )
+    add(
+        "switch",
+        "bowl_roi",
+        {
+            "name": "Bowl ROI detection",
+            "state_topic": state_topic(mid, "bowl_roi"),
+            "command_topic": cmd_topic(mid, "bowl_roi"),
+            "payload_on": "ON",
+            "payload_off": "OFF",
+            "state_on": "ON",
+            "state_off": "OFF",
+            "icon": "mdi:image-filter-center-focus",
         },
     )
     return msgs

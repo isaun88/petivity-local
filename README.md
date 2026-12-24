@@ -22,9 +22,10 @@ and get on-demand native 24 fps live video plus a local web dashboard.
     shadow, next feeding time, dispense/activity events, uploads;
   - answers the feeder's object-ingestion requests with local HTTP upload URLs
     and stores files locally;
-  - Home Assistant MQTT Discovery: **25 entities** (sensors, binary sensors,
+  - Home Assistant MQTT Discovery: **27 entities** (sensors, binary sensors,
     feed-portion number in cups, Feed now / Prime / Refresh schedule buttons,
-    Quiet IR switch);
+    Quiet IR switch, **Bowl ROI detection** switch, **Night vision mode**
+    select: Auto / On / Off);
   - local web dashboard + JSON API (controls, schedule editor, events, uploads,
     live camera, recordings, notifications, diagnostics) and an embeddable
     `/schedule` editor for Home Assistant dashboard cards;
@@ -51,6 +52,9 @@ and get on-demand native 24 fps live video plus a local web dashboard.
   - records H.264 packets unmodified to MP4 while a cat is detected after PIR,
     dispense, or stock cat-detect image triggers; starts at the next keyframe,
     stops after a no-cat grace period, and splits long visits;
+  - **Bowl ROI detection** (default ON, toggleable): only detections whose box
+    overlaps the bowl area count toward the cat score; turn it OFF for the
+    default full-frame detection;
   - dashcam-style retention: clips older than `RECORD_RETENTION_DAYS` (default
     7) or beyond `RECORD_MAX_CLIPS` (default 100) are removed oldest-first;
   - inline playback in the dashboard Recordings panel and HTTP Range serving.
@@ -58,6 +62,9 @@ and get on-demand native 24 fps live video plus a local web dashboard.
   - **Quiet IR** switch (default ON): suppresses the IR-cut filter's redundant
     day/night solenoid pulses and close-time reset so the camera only clicks
     when the ambient day/night mode actually changes;
+  - **Night vision mode** (Auto / On / Off): overrides the feeder's own
+    day/night decision (Auto = stock light sensor, On = force night/IR, Off =
+    force day/color) through the stock camera-manager pipeline;
   - camera LED (green) fades in/out while a recording is active;
   - higher-quality H.264 encoder profile (VBR 1200 kbps instead of 360 kbps,
     tighter QP limits, same 1280×720 / 24 fps), configurable via
@@ -122,7 +129,8 @@ serverfiles/                 server stack (copy/deploy as needed)
   tests/selftest.py          offline tests (paho MQTT stubbed), no hardware needed
 feeder-tools/                build/apply tools for the feeder side
   libfeeder_ctrl.c           preloaded uClibc shim (RTSP poll, GPIO quiet-IR hook,
-                             recording LED fade, encoder profile override)
+                             day/night override hook, recording LED fade,
+                             encoder profile override)
   build-feeder-ctrl.ps1      cross-compile shim (clang/lld, armv7 hard-float)
   arm_call.c, build-arm-call.ps1  small ARM ptrace function-call debug helper
   preload_test.c             LD_PRELOAD + pthread sanity test
@@ -189,8 +197,9 @@ data). The exact binary offsets are firmware-build-specific.
    write your real backend to `/userdata/feeder_ctrl.conf` as `IP:PORT` (e.g.
    `adb shell 'echo 192.0.2.50:8099 > /userdata/feeder_ctrl.conf'`). Optional
    second line `video_kbps=1200` tunes the encoder profile (400–4000 kbps).
-   The shim also hooks the feeder's own GPIO helper in memory to implement
-   Quiet IR and the recording LED fade; no binary file patch is made.
+   The shim also hooks the feeder's own GPIO helper and day/night decision
+   function in memory to implement Quiet IR, the recording LED fade and the
+   Night vision mode override; no binary file patch is made.
 5. **Start `feeder-local` with the shim** from the stock startup script (e.g.
    `/oem/usr/bin/RkLunch.sh`), replacing the stock feeder launch line:
    ```sh
@@ -245,7 +254,7 @@ docker compose exec petivity-local python petivity_auth.py status
 
 Add the **MQTT** integration pointing at `<server-ip>:1883` with
 `MQTT_USER` / `MQTT_PASS` from `.env` (MQTT 3.1.1 or 5.x both work with
-Mosquitto). Discovery prefix `homeassistant`. One device appears with 25
+Mosquitto). Discovery prefix `homeassistant`. One device appears with 27
 entities:
 
 - 14 sensors: Battery, Power source, Kibble level, Last cat, Wi-Fi signal
@@ -258,16 +267,25 @@ entities:
   unit `cup`). State/command topic also accept legacy 1/8-cup integer units
   (1–6).
 - 3 buttons: Feed now, Prime, Refresh schedule.
-- 1 switch: **Quiet IR (no camera click)** (`state`/`cmd` topic
-  `petivity/<DEVICE_MID>/{state,cmd}/quiet_ir`, `ON`/`OFF`, default `ON`).
-  When ON the shim suppresses redundant IR-cut filter solenoid pulses (the
-  clicking on camera wake/close); the filter still switches on a real
-  day/night change. Turning it OFF restores stock pulsing.
+- 2 switches:
+  - **Quiet IR (no camera click)** (`state`/`cmd` topic
+    `petivity/<DEVICE_MID>/{state,cmd}/quiet_ir`, `ON`/`OFF`, default `ON`).
+    When ON the shim suppresses redundant IR-cut filter solenoid pulses (the
+    clicking on camera wake/close); the filter still switches on a real
+    day/night change. Turning it OFF restores stock pulsing.
+  - **Bowl ROI detection** (`petivity/<DEVICE_MID>/{state,cmd}/bowl_roi`,
+    `ON`/`OFF`, default `ON`). ON counts only cat detections overlapping the
+    bowl area (at least 25% of the box); OFF uses default full-frame
+    detection.
+- 1 select: **Night vision mode** (`petivity/<DEVICE_MID>/{state,cmd}/night_vision`,
+  options `Auto` / `On` / `Off`, default `Auto`). Auto follows the stock light
+  sensor; On forces night/IR mode; Off forces day/color mode. The stock camera
+  manager applies changes automatically.
 
 State topics: `petivity/<DEVICE_MID>/state/<key>` (e.g. `battery`, `bowl`,
-`shadow`, `last_dispense`, `next_feed`, `feed_portion`, `quiet_ir`); availability:
-`petivity/<DEVICE_MID>/availability`; commands:
-`petivity/<DEVICE_MID>/cmd/<key>`.
+`shadow`, `last_dispense`, `next_feed`, `feed_portion`, `quiet_ir`,
+`night_vision`, `bowl_roi`); availability: `petivity/<DEVICE_MID>/availability`;
+commands: `petivity/<DEVICE_MID>/cmd/<key>`.
 
 ### Live camera (native 24 fps)
 
@@ -321,11 +339,16 @@ or via `GET /api/recordings` / `GET /recordings/<timestamp>.mp4` (HTTP Range
 supported). They are not exposed as HA MQTT entities.
 
 Recorder behavior: PIR motion, dispense, or image-upload triggers open a short
-watch window; the backend
-holds the RTSP stream, decodes/scores frames with the YOLOX cat ensemble, and
-copies H.264 packets into an MP4 while a cat is detected. Stops after 6 s with
-no cat; long visits split at 300 s; retention removes clips older than 7 days
-or beyond 100 clips, oldest first.
+watch window; the backend holds the RTSP stream, decodes/scores frames with the
+YOLOX cat ensemble, and copies H.264 packets into an MP4 while a cat is detected.
+With **Bowl ROI detection** ON (default) only detections whose box overlaps the
+bowl ROI by at least 25% of the box area count; the ROI is normalized
+`x0,y0,x1,y1` in `RECORD_ROI` (default `0.18,0.32,0.62,1.0` of the frame).
+Toggle it from the dashboard, the HA switch, or `POST /api/bowl_roi`; OFF
+restores default full-frame detection. It only gates the backend recorder's
+triggers — PIR still wakes the stock camera. Stops after 6 s with no cat; long
+visits split at 300 s; retention removes clips older than 7 days or beyond 100
+clips, oldest first.
 
 While a recording is active, the feeder's green camera LED fades in/out
 repeatedly (software PWM via the shim) and returns to its normal steady state
@@ -380,9 +403,10 @@ reference).
 Open `http://<server-ip>:8099/` for the dashboard:
 
 - Status cards, Live camera (Watch live MJPEG, Stop, Snapshot, Quiet IR
-  toggle), Recordings gallery, Notifications (Discord status + test), Feed
-  portion select in cups, Feed now / Prime / Refresh schedule, 7-day schedule
-  editor, recent events, uploads gallery, raw diagnostics.
+  toggle, Night vision select Auto / On / Off, Bowl ROI detection toggle),
+  Recordings gallery, Notifications (Discord status + test), Feed portion
+  select in cups, Feed now / Prime / Refresh schedule, 7-day schedule editor,
+  recent events, uploads gallery, raw diagnostics.
 
 All routes except `/login`, `/favicon.ico`, minimal `/healthz`,
 `/feeder/rtsp/poll` (feeder IPs only) and signed `PUT` upload links require a
@@ -404,7 +428,7 @@ the signed links the backend returns for T=24 requests.
 | GET | `/api/live/snapshot.jpg[?fresh=1&timeout=15]` | one JPEG frame; cached up to 300 s unless `fresh=1` forces an RTSP wake |
 | GET | `/api/recordings` | recorder status + clip metadata list |
 | GET | `/recordings/<file>.mp4` | recorded clip (Range / seeking supported) |
-| GET | `/feeder/rtsp/poll?cur=0\|1&ret=N` | feeder shim poll; returns `<rtsp> <quiet_ir> <recording>` (first int is start/stop RTSP) |
+| GET | `/feeder/rtsp/poll?cur=0\|1&ret=N` | feeder shim poll; returns `<rtsp> <quiet_ir> <recording> <night_vision>` e.g. `0 1 0 0` (first int: start/stop RTSP; 4th int 0 auto / 1 on-night / 2 off-day; older shims read only the first integer) |
 | GET | `/uploads/<OT>/<file>` | stored uploads |
 | POST | `/api/feed` `{"cups": 0.125..0.75}` or `{"portion": 1..6}` | DispenseNow |
 | POST | `/api/prime` | Priming |
@@ -412,6 +436,8 @@ the signed links the backend returns for T=24 requests.
 | POST | `/api/schedule` `{V,TZN,SCH}` or `SCH` | replace whole-week schedule |
 | POST | `/api/notifications/test` | queue a Discord test notification (400 if disabled) |
 | POST | `/api/quiet_ir` `{"enabled":true\|false}` | toggle Quiet IR (same setting as the HA switch) |
+| POST | `/api/night_vision` `{"mode":"auto"\|"on"\|"off"}` | set Night vision mode (same setting as the HA select) |
+| POST | `/api/bowl_roi` `{"enabled":true\|false}` | toggle Bowl ROI detection (ON = bowl area, OFF = default full-frame) |
 
 Environment variables (defaults shown): `ENABLE_LIVE_VIDEO=true`,
 `FEEDER_RTSP_URL=rtsp://192.0.2.20:554/live/0`, `LIVE_IDLE_STOP=8`,
@@ -424,6 +450,7 @@ Environment variables (defaults shown): `ENABLE_LIVE_VIDEO=true`,
 `RECORD_PIR_WATCH=30`, `RECORD_DISPENSE_WATCH=90`,
 `RECORD_MIN_CLIP_SECONDS=2`, `RECORD_MAX_CLIP_SECONDS=300`,
 `RECORD_RETENTION_DAYS=7`, `RECORD_MAX_CLIPS=100`,
+`RECORD_ROI=0.18,0.32,0.62,1.0` (normalized bowl ROI `x0,y0,x1,y1`),
 `DISCORD_WEBHOOK_URL=` (empty = disabled), `DISCORD_RECORDINGS_WEBHOOK_URL=`,
 `DISCORD_BATTERY_LOW_PCT=20`, `DISCORD_ALERT_COOLDOWN=300`,
 `DISCORD_MAX_UPLOAD_MB=9`, `AUTH_ENABLED=true`, `AUTH_SESSION_HOURS=168`,
@@ -439,12 +466,13 @@ python serverfiles/tests/selftest.py
 
 Offline self-test (stdlib + paho-mqtt stubbed): JWT/SRF and schedule/portion
 validation, upload links, state persistence and next-feed logic, HA discovery
-payloads (including the Quiet IR switch), live demand accounting
-(MJPEG/native/snapshot), recorder trigger and retention bookkeeping, Discord
-alert rules + JSON/multipart webhook delivery against a local test server,
-password hashing/sessions/rate limiting/CLI, login/logout/CSRF/Basic auth,
-signed upload links and protected-route behavior, and the HTTP
-API/schedule/recordings/notifications serving. No feeder or network required.
+payloads (including the Quiet IR and Bowl ROI switches and Night vision select),
+live demand accounting (MJPEG/native/snapshot), recorder trigger/ROI/retention
+bookkeeping, Discord alert rules + JSON/multipart webhook delivery against a
+local test server, password hashing/sessions/rate limiting/CLI,
+login/logout/CSRF/Basic auth, signed upload links and protected-route behavior,
+and the HTTP API/schedule/recordings/notifications serving. No feeder or
+network required.
 
 ## Security and privacy
 
